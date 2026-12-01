@@ -140,3 +140,11 @@ test("opens the current database for every proof after key rotation", async () =
   writeKey = rotated;
   assert.equal((await verify(signedBody())).status, 200);
 });
+
+test("rejects reserved prototype keys and overly long profileIds uniformly", async () => {
+  for (const profileId of ["__proto__", "constructor", "prototype", "p".repeat(129)]) {
+    const response = await verify(signedBody({ profileId }));
+    assert.equal(response.status, 401);
+    assert.deepEqual(await response.json(), { ok: false });
+  }
+});

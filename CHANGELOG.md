@@ -4,12 +4,29 @@ Notable changes to getbased-relay are documented here. The project follows Seman
 
 ## Unreleased
 
+### Security
+
+- Reject malformed and protocol-relative HTTP request targets (`//...`) with `400` across the admin, self-service, and Context Gateway servers instead of throwing an uncaught URL parse error.
+- Hardcode `profileId: 'default'` and `context: ''` on `DELETE /api/context` verification in Context Gateway so a captured `POST /api/context` signature can no longer be replayed to revoke tokens or delete contexts.
+- Bound `profiles` metadata size (`AGENT_CONTEXT_MAX_PROFILES_META_BYTES`, default 16 KiB) and count it toward `AGENT_CONTEXT_OWNER_QUOTA_BYTES` in Context Gateway.
+- Guard `owner.contexts` and `agent-token-map.json` lookups with `Object.hasOwn`, cap `profileId` length to 128 characters, and reject reserved prototype keys (`__proto__`, `constructor`, `prototype`) in Context Gateway and Context Verifier.
+- Support a dedicated proxy-overwritten `SELF_CLIENT_IP_HEADER` (set to `x-getbased-client-ip` in `docker-compose.yml`) and validate forwarded IPs with `isIP()` in `/self/*` so Docker-bridged reverse proxies keep per-client rate-limit buckets.
+- Cap self-service compaction replay tombstones (`MAX_COMPACTED_TIMESTAMPS_PER_OWNER` / `MAX_COMPACTED_TIMESTAMPS_GLOBAL`) atomically and expose total tombstone counts in `/metrics`.
+- Cap subscriptions per WebSocket connection (`1000`), add `Cache-Control: no-store` and `X-Content-Type-Options: nosniff` headers to admin and self-service responses, and prevent log payload keys from clobbering structured log metadata.
+- Remove `python3`, `make`, and `g++` from the final production relay Docker image and add `.dockerignore` files.
+
 ### Changed
 
 - Pin `@evolu/common` 8.24.1 and `@evolu/nodejs` 4.4.3 together, adopting Evolu's SQLite 3.54.1 core, native timestamp storage, and prebuilt Node addon. Remove obsolete optional tooling peer overrides.
 - Retain the direct `better-sqlite3` dependency for getbased's operational helpers, owner proofs, metrics, and compaction.
+- Update `ws` to 8.23.0 (fixing remote auto-Pong memory exhaustion DoS), Node.js Docker images to 24.22.3-slim, and group `@evolu/*` in Dependabot config.
 
 ### Fixed
+
+- Re-read `agent-token-map.json` after async verification in `DELETE /api/context` so concurrent uploads/revocations are not overwritten.
+- Handle SQLite lookup failures inside `/self/owner-storage` and `/self/compact-owner` without crashing the relay, reopen readonly handles per lookup, and recover stale DB handles in `metrics.getQuotaUsage` and `metrics.isReady`.
+- Buffer raw bytes in Context Gateway's `readBody` before UTF-8 decoding to prevent multi-byte character corruption across chunk boundaries, flush `413` responses cleanly before closing oversized connections, and use atomic writes + LRU touch in `owner-tracker`.
+- Validate `LOG_LEVEL`, `LOG_FORMAT`, and `SELF_CLIENT_IP_HEADER` at startup.
 
 - A stale device with compacted history repeatedly uploaded discarded messages on later synchronization rounds. Reconciliation now acknowledges proven replay timestamps for that WebSocket connection only. Fresh devices still receive only live rebuilt history, and discarded payloads remain absent.
 - Release per-connection replay acknowledgements on disconnect and owner deletion.

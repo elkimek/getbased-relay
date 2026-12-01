@@ -14,6 +14,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac, randomBytes } from "node:crypto";
 import { mkdtempSync, mkdirSync } from "node:fs";
+import { connect as netConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -257,4 +258,58 @@ test("rate limit fires at request 11 on compact (matches per-IP cap)", async () 
   const limited = codes.filter(c => c === 429).length;
   assert.ok(limited >= 1, `expected at least one 429, got codes ${codes.join(",")}`);
   assert.ok(success + limited === 12, "every request returned 200 or 429");
+});
+
+test("malformed protocol-relative URL returns 400 without crashing self-server", async () => {
+  const statusLine = await new Promise((resolve, reject) => {
+    const sock = netConnect(port, "127.0.0.1", () => {
+      sock.end("GET //: HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    });
+    let raw = "";
+    sock.on("data", chunk => { raw += chunk.toString("utf8"); });
+    sock.on("error", reject);
+    sock.on("close", () => resolve(raw.split("\r\n")[0]));
+  });
+  assert.match(statusLine, /^HTTP\/1\.1 400 /);
+
+  const ts = Date.now();
+  const sig = sign("storage", ownerIdStr, ts);
+  const ok = await fetch(
+    `http://127.0.0.1:${port}/self/owner-storage?ownerId=${ownerIdStr}&timestamp=${ts}&signature=${sig}`,
+    { headers: { "X-Forwarded-For": "198.51.100.42" } },
+  );
+  assert.equal(ok.status, 200);
+});
+
+test("storage auth DB failure returns 503 without crashing and recovers after repair", async () => {
+  const db = new Database(dbPath);
+  const schema = db.prepare("SELECT sql FROM sqlite_master WHERE name = 'evolu_writeKey'").get().sql;
+  const rows = db.prepare('SELECT "ownerId", "writeKey" FROM evolu_writeKey').all();
+  db.exec("DROP TABLE evolu_writeKey");
+  db.close();
+
+  try {
+    const ts = Date.now();
+    const sig = sign("storage", ownerIdStr, ts);
+    const failed = await fetch(
+      `http://127.0.0.1:${port}/self/owner-storage?ownerId=${ownerIdStr}&timestamp=${ts}&signature=${sig}`,
+      { headers: { "X-Forwarded-For": "198.51.100.43" } },
+    );
+    assert.equal(failed.status, 503);
+    assert.deepEqual(await failed.json(), { error: "storage_unavailable" });
+  } finally {
+    const repair = new Database(dbPath);
+    repair.exec(schema);
+    const insert = repair.prepare('INSERT INTO evolu_writeKey ("ownerId", "writeKey") VALUES (?, ?)');
+    for (const row of rows) insert.run(row.ownerId, row.writeKey);
+    repair.close();
+  }
+
+  const ts = Date.now();
+  const sig = sign("storage", ownerIdStr, ts);
+  const recovered = await fetch(
+    `http://127.0.0.1:${port}/self/owner-storage?ownerId=${ownerIdStr}&timestamp=${ts}&signature=${sig}`,
+    { headers: { "X-Forwarded-For": "198.51.100.44" } },
+  );
+  assert.equal(recovered.status, 200);
 });

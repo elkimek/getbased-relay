@@ -14,6 +14,7 @@ export interface Metrics {
   getOwnerCount: () => number;
   getPerOwnerUsage: () => OwnerUsage[];
   getTotalStoredBytes: () => number;
+  getCompactedTimestampCount: () => number;
   /** Strict, single-snapshot read for admission checks; never falls back to zero. */
   getQuotaUsage: (ownerId: string) => { totalStoredBytes: number; ownerStoredBytes: number };
   isReady: () => boolean;
@@ -114,6 +115,18 @@ export function createMetrics(config: RelayConfig, logger: Logger): Metrics {
     );
   }
 
+  function getCompactedTimestampCount(): number {
+    return query(
+      (db) =>
+        (
+          db
+            .prepare(`SELECT COUNT(*) as cnt FROM ${COMPACTION_REPLAY_TABLE}`)
+            .get() as { cnt: number } | undefined
+        )?.cnt ?? 0,
+      0,
+    );
+  }
+
   function getDbFileSize(): number {
     try {
       return statSync(dbPath).size;
@@ -122,9 +135,8 @@ export function createMetrics(config: RelayConfig, logger: Logger): Metrics {
     }
   }
 
-  function getQuotaUsage(ownerId: string) {
-    if (!ensureDb()) throw new Error("Relay usage database unavailable");
-    return db!.prepare(`
+  function runQuotaQuery(database: Database.Database, ownerId: string) {
+    return database.prepare(`
       SELECT COALESCE(SUM("storedBytes"), 0) AS totalStoredBytes,
         COALESCE((SELECT "storedBytes" FROM evolu_usage WHERE "ownerId" = ?), 0)
           AS ownerStoredBytes
@@ -134,17 +146,40 @@ export function createMetrics(config: RelayConfig, logger: Logger): Metrics {
     };
   }
 
+  function getQuotaUsage(ownerId: string) {
+    if (!ensureDb()) throw new Error("Relay usage database unavailable");
+    try {
+      return runQuotaQuery(db!, ownerId);
+    } catch {
+      try { db?.close(); } catch {}
+      db = null;
+      if (!ensureDb()) throw new Error("Relay usage database unavailable");
+      return runQuotaQuery(db!, ownerId);
+    }
+  }
+
+  function runReadyQuery(database: Database.Database): boolean {
+    const row = database.prepare(`
+      SELECT COUNT(*) AS count FROM sqlite_master
+      WHERE type = 'table' AND name IN
+        ('evolu_timestamp', 'evolu_usage', 'evolu_writeKey', 'evolu_message', ?)
+    `).get(COMPACTION_REPLAY_TABLE) as { count: number };
+    return row.count === 5;
+  }
+
   function isReady(): boolean {
     if (!ensureDb()) return false;
     try {
-      const row = db!.prepare(`
-        SELECT COUNT(*) AS count FROM sqlite_master
-        WHERE type = 'table' AND name IN
-          ('evolu_timestamp', 'evolu_usage', 'evolu_writeKey', 'evolu_message', ?)
-      `).get(COMPACTION_REPLAY_TABLE) as { count: number };
-      return row.count === 5;
+      return runReadyQuery(db!);
     } catch {
-      return false;
+      try { db?.close(); } catch {}
+      db = null;
+      if (!ensureDb()) return false;
+      try {
+        return runReadyQuery(db!);
+      } catch {
+        return false;
+      }
     }
   }
 
@@ -161,6 +196,7 @@ export function createMetrics(config: RelayConfig, logger: Logger): Metrics {
     getOwnerCount,
     getPerOwnerUsage,
     getTotalStoredBytes,
+    getCompactedTimestampCount,
     getQuotaUsage,
     isReady,
     getDbFileSize,

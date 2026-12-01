@@ -62,7 +62,7 @@ docker compose up -d --build
 
 Requires Node.js >= 24.20.0; use Node.js 24 LTS. TypeScript is installed as a development dependency. Evolu's native addon supports Linux (glibc >=2.28 or musl) and macOS >=13.5 on x64 and arm64. Native Windows relay execution is not supported by the new addon.
 
-Both Docker images pin Node.js 24.21.0 LTS by tag and digest. Dependabot keeps updates within the current Node major; a future runtime major requires a separate LTS and compatibility review. CI runs the regression suite inside the built relay image and checks the built gateway image's startup, verified context upload, persistence, read, and revocation.
+Both Docker images pin Node.js 24.22.3 LTS by tag and digest. Dependabot keeps updates within the current Node major; a future runtime major requires a separate LTS and compatibility review. CI runs the regression suite inside the built relay image and checks the built gateway image's startup, verified context upload, persistence, read, and revocation.
 
 ```bash
 npm ci
@@ -81,6 +81,7 @@ All settings via environment variables. See [`.env.example`](.env.example) for t
 | `SELF_PORT` | `4003` | Owner-scoped self-service HTTP port |
 | `SELF_BIND` | `127.0.0.1` | Bind address for self-service port (set to `0.0.0.0` to expose directly without a reverse proxy) |
 | `SELF_ENABLED` | `true` | Set `false` to disable `/self/*` endpoints |
+| `SELF_CLIENT_IP_HEADER` | *(none)* | Dedicated proxy-overwritten client IP header for `/self/*` rate limiting (the supplied Compose stack sets `x-getbased-client-ip`) |
 | `CONTEXT_VERIFIER_PORT` | `4004` | Private Agent Access proof-verification port |
 | `CONTEXT_VERIFIER_BIND` | `127.0.0.1` | Verifier TCP bind address when a Unix socket is not configured |
 | `CONTEXT_VERIFIER_SOCKET` | *(none)* | Unix socket path; takes precedence over TCP and is used by the supplied compose deployment |
@@ -90,6 +91,8 @@ All settings via environment variables. See [`.env.example`](.env.example) for t
 | `DATA_DIR` | `./data` | Relay database and metadata directory |
 | `QUOTA_PER_OWNER_MB` | `10` | Max stored bytes per identity |
 | `QUOTA_GLOBAL_MB` | `1000` | Max total live encrypted payload bytes; excludes SQLite overhead, compaction tombstones, and Context Gateway files |
+| `MAX_COMPACTED_TIMESTAMPS_PER_OWNER` | `250000` | Max retained compaction replay tombstones per owner on self-service compaction |
+| `MAX_COMPACTED_TIMESTAMPS_GLOBAL` | `5000000` | Max retained compaction replay tombstones globally on self-service compaction |
 | `OWNER_TTL_DAYS` | `90` | Days before owner flagged as stale |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 | `LOG_FORMAT` | `json` | `json` or `text` |
@@ -117,7 +120,7 @@ transports: [{ type: "WebSocket", url: "wss://your-relay.example.com" }]
 
 **Auth scheme.** `signature = HMAC-SHA256(writeKey, "{context}:{ownerId}:{timestamp}").hex()` where `context` is `"compact"` or `"storage"`. The relay looks up the writeKey in its `evolu_writeKey` table (the same secret the Evolu client already holds for pushes), recomputes the HMAC, and timing-safe-compares. The timestamp must be within ±5 minutes of server time. All auth failures return a uniform `401 unauthorized` to avoid an owner-existence oracle.
 
-**Rate limit.** Per-IP token bucket caps `/self/compact-owner` at 10 requests/minute and `/self/owner-storage` at 60 requests/minute. Excess returns `429` with a `Retry-After` header. When the relay is behind a reverse proxy on the same host (peer = loopback), the limiter trusts the leftmost `X-Forwarded-For` entry; otherwise it uses the socket peer. Caddy's `reverse_proxy` directive sets `X-Forwarded-For` automatically, so no extra config is needed.
+**Rate limit.** Per-IP token bucket caps `/self/compact-owner` at 10 requests/minute and `/self/owner-storage` at 60 requests/minute. Excess returns `429` with a `Retry-After` header. When `SELF_CLIENT_IP_HEADER` is configured (the supplied Compose stack sets `x-getbased-client-ip`), the limiter trusts only that validated IP header so Docker-bridged proxy traffic keeps per-client buckets; otherwise, for a native reverse proxy on loopback, it trusts a valid IP from the leftmost `X-Forwarded-For` entry.
 
 **Log coalescing.** Repeated unauthorized requests with the same `(ownerId, IP, reason)` are logged once on first occurrence; further hits within 60 s suppress, and a `self.coalesced_unauthorized` summary fires on window expiry if the count exceeded 1. Stops a flood from filling the log without losing the first signal of any abuse pattern.
 
@@ -140,7 +143,9 @@ self.example.com {
 # Caddyfile — option B: single hostname, path-routing (what sync.getbased.health uses)
 sync.example.com {
     handle /self/* {
-        reverse_proxy 127.0.0.1:4003
+        reverse_proxy 127.0.0.1:4003 {
+            header_up X-Getbased-Client-IP {http.request.remote.host}
+        }
     }
     handle {
         reverse_proxy 127.0.0.1:4000

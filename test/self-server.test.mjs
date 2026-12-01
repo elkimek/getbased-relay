@@ -353,4 +353,43 @@ test("clientIp trusts X-Forwarded-For only when peer is loopback", () => {
   // No headers + no socket → 0.0.0.0 fallback.
   const fakeReq5 = { socket: {}, headers: {} };
   assert.equal(server._clientIp(fakeReq5), "0.0.0.0");
+  // Invalid XFF value on loopback (e.g. pipe injection) → rejected, falls back to peer.
+  const fakeReq6 = {
+    socket: { remoteAddress: "127.0.0.1" },
+    headers: { "x-forwarded-for": "bad|ip, 10.0.0.1" },
+  };
+  assert.equal(server._clientIp(fakeReq6), "127.0.0.1");
+});
+
+test("clientIp uses configured dedicated header over Docker bridge and ignores X-Forwarded-For", () => {
+  const { config } = setup();
+  const logger = {
+    emit() {},
+    console: { log() {}, warn() {}, error() {}, debug() {}, enabled: false },
+    setOwnerCallback() {},
+    getCurrentConnections() { return 0; },
+  };
+  const server = createSelfServer({ ...config, selfClientIpHeader: "x-getbased-client-ip" }, logger);
+  // Docker bridge peer (non-loopback) + dedicated header → uses dedicated header, ignores XFF.
+  assert.equal(
+    server._clientIp({
+      socket: { remoteAddress: "::ffff:172.18.0.1" },
+      headers: {
+        "x-forwarded-for": "198.51.100.99",
+        "x-getbased-client-ip": "203.0.113.7",
+      },
+    }),
+    "203.0.113.7",
+  );
+  // Malformed dedicated header → falls back to peer, never trusts XFF.
+  assert.equal(
+    server._clientIp({
+      socket: { remoteAddress: "172.18.0.1" },
+      headers: {
+        "x-forwarded-for": "198.51.100.99",
+        "x-getbased-client-ip": "203.0.113.7, 10.0.0.1",
+      },
+    }),
+    "172.18.0.1",
+  );
 });

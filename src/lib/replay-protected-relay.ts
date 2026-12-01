@@ -132,6 +132,7 @@ export const createReplayProtectedRelay = ({
         }),
     );
     const ownerSocketRelation = createRelation<OwnerId, WebSocket>();
+    const maxSubscriptionsPerConnection = 1000;
 
     // Paused connections cannot answer pings while their requests are served.
     // Buffered replies and incoming data also keep slow paths alive.
@@ -281,6 +282,16 @@ export const createReplayProtectedRelay = ({
       };
       const options: ApplyProtocolMessageAsRelayOptions = {
         subscribe: (ownerId) => {
+          if (
+            !ownerSocketRelation.has(ownerId, ws) &&
+            ownerSocketRelation.aCountForB(ws) >= maxSubscriptionsPerConnection
+          ) {
+            relayConsole.warn("[relay]", "subscription limit exceeded", {
+              ownerId,
+              limit: maxSubscriptionsPerConnection,
+            });
+            return;
+          }
           ownerSocketRelation.add(ownerId, ws);
           relayConsole.log("[relay]", "subscribe", {
             ownerId,

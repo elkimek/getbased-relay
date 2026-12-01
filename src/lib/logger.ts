@@ -74,7 +74,7 @@ export function createLogger(config: RelayConfig): Logger {
 
     if (isJson) {
       stream.write(
-        serialize({ ts: new Date().toISOString(), level, event, ...data }) +
+        serialize({ ...data, ts: new Date().toISOString(), level, event }) +
           "\n",
       );
     } else {

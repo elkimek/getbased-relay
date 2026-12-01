@@ -48,11 +48,12 @@
 
 import { createServer, type IncomingMessage, type ServerResponse } from "http";
 import { createHmac, timingSafeEqual } from "crypto";
+import { isIP } from "net";
 import { join } from "path";
 import Database from "better-sqlite3";
 import type { RelayConfig } from "./config.js";
 import type { Logger } from "./logger.js";
-import { compactOwner } from "./compact-owner.js";
+import { CompactionLimitError, compactOwner } from "./compact-owner.js";
 import { withOwnerWriteLock } from "./owner-write-lock.js";
 
 const TIMESTAMP_WINDOW_MS = 5 * 60 * 1000;
@@ -95,19 +96,27 @@ type WriteKeyLookup = (ownerId: Buffer) => Buffer | null;
 interface BucketState { count: number; resetAt: number }
 interface CoalesceState { count: number; firstAt: number; expiresAt: number }
 
-// Pull the real client IP. When req.socket is loopback (relay sits
-// behind Caddy on the same host), trust X-Forwarded-For — Caddy sets
-// it by default on reverse_proxy. Otherwise use the socket peer.
-// Multi-hop XFF: we want the LEFTMOST entry (the original client),
-// since intermediate proxies append to the right.
-function clientIp(req: IncomingMessage): string {
+// Pull the real client IP.
+// When SELF_CLIENT_IP_HEADER is configured (e.g. x-getbased-client-ip in
+// Docker Compose, overwritten by Caddy from the socket peer), trust only that
+// dedicated header (validated with isIP) and ignore X-Forwarded-For so callers
+// cannot mint rate-limit buckets.
+// Otherwise, when req.socket is loopback (native reverse proxy on the same
+// host), trust the leftmost valid IP in X-Forwarded-For; otherwise use peer.
+function extractClientIp(req: IncomingMessage, clientIpHeader?: string | null): string {
   const peer = req.socket.remoteAddress || "0.0.0.0";
+  if (clientIpHeader) {
+    const supplied = req.headers[clientIpHeader];
+    const candidate = (Array.isArray(supplied) ? supplied[0] : supplied ?? "").trim();
+    if (candidate && isIP(candidate)) return candidate;
+    return peer;
+  }
   const isLoopback = peer === "127.0.0.1" || peer === "::1" || peer === "::ffff:127.0.0.1";
   if (isLoopback) {
     const xff = req.headers["x-forwarded-for"];
     if (typeof xff === "string" && xff.length > 0) {
       const first = xff.split(",")[0]?.trim();
-      if (first) return first;
+      if (first && isIP(first)) return first;
     }
   }
   return peer;
@@ -187,17 +196,26 @@ function verifySignature(
 function readJsonBody<T = unknown>(req: IncomingMessage): Promise<T> {
   return new Promise((resolve, reject) => {
     let total = 0;
+    let settled = false;
     const chunks: Buffer[] = [];
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     req.on("data", (chunk: Buffer) => {
+      if (settled) return;
       total += chunk.length;
       if (total > MAX_BODY_BYTES) {
-        reject(new Error("body_too_large"));
-        req.destroy();
+        req.pause();
+        fail(new Error("body_too_large"));
         return;
       }
       chunks.push(chunk);
     });
     req.on("end", () => {
+      if (settled) return;
+      settled = true;
       try {
         const text = Buffer.concat(chunks).toString("utf8");
         const body: unknown = JSON.parse(text);
@@ -209,7 +227,10 @@ function readJsonBody<T = unknown>(req: IncomingMessage): Promise<T> {
         reject(e as Error);
       }
     });
-    req.on("error", reject);
+    req.on("error", (err) => fail(err));
+    req.on("close", () => {
+      if (!req.complete) fail(new Error("request_aborted"));
+    });
   });
 }
 
@@ -301,26 +322,40 @@ export function createSelfServer(
   // not have to wait for a 30s timer to fire.
   if (typeof sweepInterval.unref === "function") sweepInterval.unref();
 
-  // Lazily open and reuse a single read-handle for writeKey lookups.
-  // Compaction itself opens a fresh write-handle per call (matching the
-  // admin path) — keeps the read path responsive even while a compact
-  // is in flight under the relay's WAL lock.
-  let lookupDb: Database.Database | null = null;
+  const clientIp = (req: IncomingMessage): string =>
+    extractClientIp(req, config.selfClientIpHeader);
+
+  // Open a short-lived readonly handle per writeKey lookup (matching the
+  // verifier path). Avoids holding a stale inode across DB replacement or
+  // key rotation and ensures lookup errors never leave a wedged handle.
   function lookupWriteKey(ownerId: Buffer): Buffer | null {
     const dbPath = join(config.dataDir, `${config.relayName}.db`);
-    if (!lookupDb) {
-      lookupDb = new Database(dbPath, { fileMustExist: true, readonly: true });
-      lookupDb.pragma("busy_timeout = 5000");
+    const db = new Database(dbPath, { fileMustExist: true, readonly: true });
+    try {
+      db.pragma("busy_timeout = 5000");
+      const row = db
+        .prepare('SELECT "writeKey" FROM evolu_writeKey WHERE "ownerId" = ?')
+        .get(ownerId) as { writeKey: Buffer } | undefined;
+      return row?.writeKey ?? null;
+    } finally {
+      db.close();
     }
-    const row = lookupDb
-      .prepare('SELECT "writeKey" FROM evolu_writeKey WHERE "ownerId" = ?')
-      .get(ownerId) as { writeKey: Buffer } | undefined;
-    return row?.writeKey ?? null;
   }
 
-  function jsonResponse(res: ServerResponse, status: number, body: unknown): void {
-    res.writeHead(status, { "Content-Type": "application/json" });
-    res.end(JSON.stringify(body));
+  function jsonResponse(
+    res: ServerResponse,
+    status: number,
+    body: unknown,
+    closeAfter = false,
+  ): void {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    };
+    if (closeAfter) headers.Connection = "close";
+    res.writeHead(status, headers);
+    res.end(JSON.stringify(body), closeAfter ? () => { res.socket?.destroy(); } : undefined);
   }
 
   async function handleCompactOwner(
@@ -338,8 +373,13 @@ export function createSelfServer(
     try {
       body = await readJsonBody(req);
     } catch (e) {
-      const msg = (e as Error).message === "body_too_large" ? "body_too_large" : "invalid_json";
-      jsonResponse(res, 400, { error: msg });
+      const msg = (e as Error).message;
+      if (msg === "request_aborted") return;
+      if (msg === "body_too_large") {
+        jsonResponse(res, 413, { error: "body_too_large" }, true);
+        return;
+      }
+      jsonResponse(res, 400, { error: "invalid_json" });
       return;
     }
     const ownerIdStr = typeof body.ownerId === "string" ? body.ownerId : null;
@@ -350,14 +390,24 @@ export function createSelfServer(
     }
     const timestampMs = typeof body.timestamp === "number" ? body.timestamp : NaN;
     const signatureHex = typeof body.signature === "string" ? body.signature : "";
-    const authErr = verifySignature(
-      ownerId,
-      timestampMs,
-      signatureHex,
-      "compact",
-      ownerIdStr,
-      lookupWriteKey,
-    );
+    let authErr: { status: number; error: string } | null;
+    try {
+      authErr = verifySignature(
+        ownerId,
+        timestampMs,
+        signatureHex,
+        "compact",
+        ownerIdStr,
+        lookupWriteKey,
+      );
+    } catch (e) {
+      logger.emit("warn", "self.compact_owner_auth_db_failed", {
+        ownerId: ownerIdStr,
+        error: (e as Error).message,
+      });
+      jsonResponse(res, 503, { error: "storage_unavailable" });
+      return;
+    }
     if (authErr) {
       if (logShouldEmit(ownerIdStr, ip, `compact:${authErr.error}`)) {
         logger.emit("warn", "self.compact_owner_unauthorized", {
@@ -380,7 +430,10 @@ export function createSelfServer(
         const db = new Database(dbPath, { fileMustExist: true });
         try {
           db.pragma("busy_timeout = 30000");
-          return compactOwner(db, ownerId);
+          return compactOwner(db, ownerId, {
+            maxPerOwner: config.maxCompactedTimestampsPerOwner,
+            maxGlobal: config.maxCompactedTimestampsGlobal,
+          });
         } finally {
           db.close();
         }
@@ -391,6 +444,20 @@ export function createSelfServer(
       });
       jsonResponse(res, 200, { ownerId: ownerIdStr, ...result });
     } catch (e) {
+      if (e instanceof CompactionLimitError) {
+        logger.emit("warn", "self.compact_owner_limit_exceeded", {
+          ownerId: ownerIdStr,
+          scope: e.scope,
+          projected: e.projected,
+          limit: e.limit,
+        });
+        jsonResponse(res, 409, {
+          error: "compaction_limit_exceeded",
+          scope: e.scope,
+          limit: e.limit,
+        });
+        return;
+      }
       logger.emit("warn", "self.compact_owner_failed", {
         ownerId: ownerIdStr,
         error: (e as Error).message,
@@ -419,14 +486,24 @@ export function createSelfServer(
     }
     const timestampMs = Number(url.searchParams.get("timestamp"));
     const signatureHex = url.searchParams.get("signature") ?? "";
-    const authErr = verifySignature(
-      ownerId,
-      timestampMs,
-      signatureHex,
-      "storage",
-      ownerIdStr,
-      lookupWriteKey,
-    );
+    let authErr: { status: number; error: string } | null;
+    try {
+      authErr = verifySignature(
+        ownerId,
+        timestampMs,
+        signatureHex,
+        "storage",
+        ownerIdStr,
+        lookupWriteKey,
+      );
+    } catch (e) {
+      logger.emit("warn", "self.owner_storage_auth_db_failed", {
+        ownerId: ownerIdStr,
+        error: (e as Error).message,
+      });
+      jsonResponse(res, 503, { error: "storage_unavailable" });
+      return;
+    }
     if (authErr) {
       if (logShouldEmit(ownerIdStr, ip, `storage:${authErr.error}`)) {
         logger.emit("warn", "self.owner_storage_unauthorized", {
@@ -493,8 +570,6 @@ export function createSelfServer(
   }
 
   const server = createServer((req, res) => {
-    const url = new URL(req.url ?? "/", `http://localhost:${config.selfPort}`);
-
     // CORS preflight: allow any origin since this is HMAC-authed (the
     // signature is the only thing that matters; cookies / referrer don't
     // factor in). Restrict to the two methods + content-type the server
@@ -511,6 +586,18 @@ export function createSelfServer(
     }
     res.setHeader("Access-Control-Allow-Origin", "*");
 
+    const rawUrl = req.url ?? "/";
+    let url: URL;
+    try {
+      if (!rawUrl.startsWith("/") || rawUrl.startsWith("//")) {
+        throw new Error("Invalid request target");
+      }
+      url = new URL(rawUrl, `http://localhost:${config.selfPort}`);
+    } catch {
+      jsonResponse(res, 400, { error: "invalid_url" });
+      return;
+    }
+
     if (req.method === "POST" && url.pathname === "/self/compact-owner") {
       void handleCompactOwner(req, res).catch((error: unknown) => {
         logger.emit("error", "self.request_failed", { error: String(error) });
@@ -521,7 +608,14 @@ export function createSelfServer(
       return;
     }
     if (req.method === "GET" && url.pathname === "/self/owner-storage") {
-      handleOwnerStorage(req, res, url);
+      try {
+        handleOwnerStorage(req, res, url);
+      } catch (error: unknown) {
+        logger.emit("error", "self.request_failed", { error: String(error) });
+        if (!res.headersSent && !res.destroyed) {
+          jsonResponse(res, 500, { error: "request_failed" });
+        }
+      }
       return;
     }
     jsonResponse(res, 404, { error: "Not found" });
@@ -549,8 +643,6 @@ export function createSelfServer(
   function stop(): Promise<void> {
     return new Promise((resolve) => {
       try { clearInterval(sweepInterval); } catch {}
-      try { lookupDb?.close(); } catch {}
-      lookupDb = null;
       server.close(() => resolve());
     });
   }

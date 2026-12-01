@@ -14,6 +14,8 @@ import type { Logger } from "./logger.js";
 
 const TIMESTAMP_WINDOW_MS = 5 * 60 * 1000;
 const MAX_BODY_BYTES = 8 * 1024;
+const MAX_PROFILE_ID_LENGTH = 128;
+const RESERVED_PROFILE_IDS = new Set(["__proto__", "constructor", "prototype"]);
 
 type VerificationBody = {
   ownerId?: unknown;
@@ -39,29 +41,40 @@ function checkBearer(req: IncomingMessage, token: string): boolean {
   );
 }
 
-function json(res: ServerResponse, status: number, body: object): void {
-  res.writeHead(status, {
+function json(res: ServerResponse, status: number, body: object, closeAfter = false): void {
+  const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
-  });
-  res.end(JSON.stringify(body));
+  };
+  if (closeAfter) headers.Connection = "close";
+  res.writeHead(status, headers);
+  res.end(JSON.stringify(body), closeAfter ? () => { res.socket?.destroy(); } : undefined);
 }
 
 function readJsonBody(req: IncomingMessage): Promise<VerificationBody> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let bytes = 0;
+    let settled = false;
+    const fail = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
     req.on("data", (chunk: Buffer) => {
+      if (settled) return;
       bytes += chunk.length;
       if (bytes > MAX_BODY_BYTES) {
-        reject(new Error("payload_too_large"));
-        req.destroy();
+        req.pause();
+        fail(new Error("payload_too_large"));
         return;
       }
       chunks.push(chunk);
     });
     req.on("end", () => {
+      if (settled) return;
+      settled = true;
       try {
         const body: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
         if (body === null || typeof body !== "object" || Array.isArray(body)) {
@@ -72,7 +85,10 @@ function readJsonBody(req: IncomingMessage): Promise<VerificationBody> {
         reject(new Error("invalid_json"));
       }
     });
-    req.on("error", reject);
+    req.on("error", (err) => fail(err));
+    req.on("close", () => {
+      if (!req.complete) fail(new Error("request_aborted"));
+    });
   });
 }
 
@@ -120,9 +136,10 @@ export function createContextVerifierServer(
     try {
       body = await readJsonBody(req);
     } catch (error) {
-      json(res, (error as Error).message === "payload_too_large" ? 413 : 400, {
-        ok: false,
-      });
+      const msg = (error as Error).message;
+      if (msg === "request_aborted") return;
+      const tooLarge = msg === "payload_too_large";
+      json(res, tooLarge ? 413 : 400, { ok: false }, tooLarge);
       return;
     }
 
@@ -138,6 +155,9 @@ export function createContextVerifierServer(
       Math.abs(Date.now() - timestamp) > TIMESTAMP_WINDOW_MS ||
       !/^[0-9a-f]{64}$/i.test(signature) ||
       !/^[0-9a-f]{64}$/i.test(tokenHash) ||
+      profileId.length === 0 ||
+      profileId.length > MAX_PROFILE_ID_LENGTH ||
+      RESERVED_PROFILE_IDS.has(profileId) ||
       !/^[a-zA-Z0-9_-]+$/.test(profileId) ||
       !/^[0-9a-f]{64}$/i.test(contextHash)
     ) {

@@ -24,7 +24,7 @@ import {
 } from "@evolu/common/local-first";
 import { createNodeJsSqliteDriver } from "@evolu/nodejs";
 
-import { compactOwner } from "../dist/lib/compact-owner.js";
+import { CompactionLimitError, compactOwner } from "../dist/lib/compact-owner.js";
 import { createCompactionReplayGuard } from "../dist/lib/compaction-replay.js";
 
 installPolyfills();
@@ -278,4 +278,32 @@ test("compactOwner does not touch other owners' state", () => {
   assert.equal(bTs.c, 3, "other owner's timestamps untouched");
   assert.equal(bUsage.storedBytes, 3000, "other owner's storedBytes untouched");
   assert.notEqual(bUsage.firstTimestamp, null, "other owner's first/lastTimestamp untouched");
+});
+
+test("compactOwner enforces per-owner and global tombstone limits atomically", () => {
+  const { db } = setup();
+  const ownerA = randomBytes(16);
+  const ownerB = randomBytes(16);
+  seedOwner(db, ownerA, { messageCount: 5 });
+  seedOwner(db, ownerB, { messageCount: 3 });
+
+  assert.throws(
+    () => compactOwner(db, ownerA, { maxPerOwner: 4 }),
+    (err) => err instanceof CompactionLimitError && err.scope === "owner" && err.limit === 4,
+  );
+  // Transaction must roll back completely on limit failure.
+  assert.equal(db.prepare('SELECT COUNT(*) as c FROM evolu_message WHERE "ownerId" = ?').get(ownerA).c, 5);
+  assert.equal(db.prepare('SELECT COUNT(*) as c FROM getbased_compacted_timestamp WHERE "ownerId" = ?').get(ownerA).c, 0);
+
+  // Within per-owner limit succeeds.
+  const okA = compactOwner(db, ownerA, { maxPerOwner: 5, maxGlobal: 6 });
+  assert.equal(okA.deletedMessages, 5);
+
+  // Second owner pushes global total to 8 > 6 → rejected and rolled back.
+  assert.throws(
+    () => compactOwner(db, ownerB, { maxPerOwner: 5, maxGlobal: 6 }),
+    (err) => err instanceof CompactionLimitError && err.scope === "global" && err.limit === 6,
+  );
+  assert.equal(db.prepare('SELECT COUNT(*) as c FROM evolu_message WHERE "ownerId" = ?').get(ownerB).c, 3);
+  assert.equal(db.prepare('SELECT COUNT(*) as c FROM getbased_compacted_timestamp').get().c, 5);
 });

@@ -2,12 +2,14 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac, createHash, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
+import { connect as netConnect } from 'node:net';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 let server, verifierServer, requestIp, port, ownerId, writeKey, token, tokenHash, dataDir;
 let verifierRequests = 0;
+let verifierGate = null;
 
 function sha256Hex(value) {
   return createHash('sha256').update(String(value || '')).digest('hex');
@@ -35,8 +37,11 @@ before(async () => {
     verifierRequests += 1;
     const chunks = [];
     req.on('data', chunk => chunks.push(chunk));
-    req.on('end', () => {
+    req.on('end', async () => {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (verifierGate && body.contextHash === sha256Hex('')) {
+        await verifierGate();
+      }
       const message = `agent-context:${body.ownerId}:${body.timestamp}:${body.tokenHash}:${body.profileId}:${body.contextHash}`;
       const expected = createHmac('sha256', writeKey).update(message).digest('hex');
       const ok = req.headers.authorization === 'Bearer verifier-test-token'
@@ -250,4 +255,142 @@ test('write-key rotation is picked up by the verifier without restarting the gat
     body: JSON.stringify({ ownerId, profileId, context, timestamp, signature }),
   });
   assert.equal(res.status, 200);
+});
+
+test('malformed protocol-relative request URL returns 400 without crashing gateway', async () => {
+  const statusLine = await new Promise((resolve, reject) => {
+    const sock = netConnect(port, '127.0.0.1', () => {
+      sock.end('GET //: HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+    });
+    let raw = '';
+    sock.on('data', chunk => { raw += chunk.toString('utf8'); });
+    sock.on('error', reject);
+    sock.on('close', () => resolve(raw.split('\r\n')[0]));
+  });
+  assert.match(statusLine, /^HTTP\/1\.1 400 /);
+  assert.equal((await fetch(`http://127.0.0.1:${port}/health`)).status, 200);
+});
+
+test('POST upload signature cannot be replayed to DELETE /api/context', async () => {
+  const profileId = 'p1';
+  const context = JSON.stringify({ encryptedContext: { version: 2, ciphertext: 'replay-guard' } });
+  const timestamp = Date.now();
+  const signature = signContext({ profileId, context, timestamp });
+  const body = JSON.stringify({ ownerId, profileId, context, timestamp, signature });
+
+  const upload = await fetch(`http://127.0.0.1:${port}/api/context`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body,
+  });
+  assert.equal(upload.status, 200);
+
+  const replayedDelete = await fetch(`http://127.0.0.1:${port}/api/context`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body,
+  });
+  assert.equal(replayedDelete.status, 401);
+
+  const stillThere = await fetch(`http://127.0.0.1:${port}/api/context?profile=p1`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(stillThere.status, 200);
+});
+
+test('Object.prototype keys and oversized profileIds are rejected', async () => {
+  const context = JSON.stringify({ encryptedContext: { version: 2, ciphertext: 'proto-check' } });
+  for (const badProfile of ['__proto__', 'constructor', 'prototype', 'a'.repeat(129)]) {
+    const timestamp = Date.now();
+    const signature = signContext({ profileId: badProfile, context, timestamp });
+    const post = await fetch(`http://127.0.0.1:${port}/api/context`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ownerId, profileId: badProfile, context, timestamp, signature }),
+    });
+    assert.equal(post.status, 400, `POST should reject profileId=${badProfile.slice(0, 20)}`);
+  }
+  for (const protoKey of ['constructor', 'toString', 'valueOf', 'hasOwnProperty']) {
+    const get = await fetch(`http://127.0.0.1:${port}/api/context?profile=${protoKey}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(get.status, 404, `GET should return 404 for prototype key ${protoKey}`);
+  }
+});
+
+test('profiles metadata is bounded and counted toward owner quota', async () => {
+  const profileId = 'p1';
+  const context = JSON.stringify({ encryptedContext: { version: 2, ciphertext: 'meta-cap' } });
+  const timestamp = Date.now();
+  const signature = signContext({ profileId, context, timestamp });
+
+  const hugeProfiles = { data: 'x'.repeat(20 * 1024) };
+  const tooBigMeta = await fetch(`http://127.0.0.1:${port}/api/context`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ownerId, profileId, context, profiles: hugeProfiles, timestamp, signature }),
+  });
+  assert.equal(tooBigMeta.status, 413);
+
+  // OWNER_QUOTA_BYTES is 2000 in this suite; 1900 bytes of profiles metadata must trip owner quota.
+  const quotaBustingProfiles = [{ id: 'p1', label: 'y'.repeat(1900) }];
+  const quotaHit = await fetch(`http://127.0.0.1:${port}/api/context`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ownerId, profileId, context, profiles: quotaBustingProfiles, timestamp, signature }),
+  });
+  assert.equal(quotaHit.status, 413);
+  assert.equal((await quotaHit.json()).error, 'owner_quota_exceeded');
+});
+
+test('concurrent POST during an in-flight DELETE is not lost in agent-token-map', async () => {
+  const tokenToRevoke = 'c'.repeat(64); // registered as token2 in earlier test
+  const newToken = 'e'.repeat(64);
+  const newTokenHash = sha256Hex(newToken);
+  let releaseDelete;
+  let deleteEntered;
+  const enteredPromise = new Promise(resolve => { deleteEntered = resolve; });
+  const gatePromise = new Promise(resolve => { releaseDelete = resolve; });
+  verifierGate = () => { deleteEntered(); return gatePromise; };
+
+  try {
+    const deleteTs = Date.now();
+    const deleteSig = signContext({ profileId: 'default', context: '', timestamp: deleteTs, tokenHash: sha256Hex(tokenToRevoke) });
+    const deletePromise = fetch(`http://127.0.0.1:${port}/api/context`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${tokenToRevoke}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ownerId, timestamp: deleteTs, signature: deleteSig }),
+    });
+    await enteredPromise;
+
+    // While DELETE is awaiting the verifier, update an existing token via POST (writes tokenMap).
+    const postTs = Date.now();
+    const context = JSON.stringify({ encryptedContext: { version: 2, ciphertext: 'concurrent-update' } });
+    const postSig = signContext({ profileId: 'p1', context, timestamp: postTs, tokenHash });
+    // Also simulate another owner/token entry written into agent-token-map.json concurrently.
+    const mapPath = join(dataDir, 'agent-token-map.json');
+    const midMap = JSON.parse(readFileSync(mapPath, 'utf8'));
+    midMap[newTokenHash] = { ownerId: Buffer.alloc(16, 9).toString('base64url'), createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+    writeFileSync(mapPath, JSON.stringify(midMap));
+
+    const postRes = await fetch(`http://127.0.0.1:${port}/api/context`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ownerId, profileId: 'p1', context, timestamp: postTs, signature: postSig }),
+    });
+    assert.equal(postRes.status, 200);
+
+    releaseDelete();
+    const deleteRes = await deletePromise;
+    assert.equal(deleteRes.status, 200);
+    assert.equal((await deleteRes.json()).deleted, true);
+
+    const finalMap = JSON.parse(readFileSync(mapPath, 'utf8'));
+    assert.equal(finalMap[sha256Hex(tokenToRevoke)], undefined, 'revoked token should be removed');
+    assert.ok(finalMap[newTokenHash], 'concurrently added token mapping must not be overwritten');
+    assert.ok(finalMap[tokenHash], 'existing token mapping must remain');
+  } finally {
+    verifierGate = null;
+    releaseDelete?.();
+  }
 });
