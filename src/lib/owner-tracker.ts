@@ -1,4 +1,4 @@
-import { readFileSync, renameSync, writeFileSync } from "fs";
+import { readFileSync, renameSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import type { RelayConfig } from "./config.js";
 import type { Logger } from "./logger.js";
@@ -33,14 +33,15 @@ export function createOwnerTracker(
   }
 
   function persist(): void {
+    const tmpPath = `${sidecarPath}.${process.pid}.${Date.now()}.tmp`;
     try {
-      const tmpPath = `${sidecarPath}.${process.pid}.${Date.now()}.tmp`;
       writeFileSync(
         tmpPath,
         JSON.stringify(Object.fromEntries(lastSeen), null, 2),
       );
       renameSync(tmpPath, sidecarPath);
     } catch (e) {
+      try { rmSync(tmpPath, { force: true }); } catch {}
       logger.emit("error", "owner_tracker.persist_failed", {
         error: (e as Error).message,
       });

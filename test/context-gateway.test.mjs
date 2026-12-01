@@ -394,3 +394,28 @@ test('concurrent POST during an in-flight DELETE is not lost in agent-token-map'
     releaseDelete?.();
   }
 });
+
+test('DELETE /api/context accepts non-default profileId signed over empty context', async () => {
+  const nonDefaultToken = 'f'.repeat(64);
+  const nonDefaultHash = sha256Hex(nonDefaultToken);
+  const profileId = 'p2';
+  const context = JSON.stringify({ encryptedContext: { version: 2, ciphertext: 'non-default-revoke' } });
+  const uploadTs = Date.now();
+  const uploadSig = signContext({ profileId, context, timestamp: uploadTs, tokenHash: nonDefaultHash });
+  const upload = await fetch(`http://127.0.0.1:${port}/api/context`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${nonDefaultToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ownerId, profileId, context, timestamp: uploadTs, signature: uploadSig }),
+  });
+  assert.equal(upload.status, 200);
+
+  const revokeTs = Date.now();
+  const revokeSig = signContext({ profileId, context: '', timestamp: revokeTs, tokenHash: nonDefaultHash });
+  const revoke = await fetch(`http://127.0.0.1:${port}/api/context`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${nonDefaultToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ownerId, profileId, context: '', timestamp: revokeTs, signature: revokeSig }),
+  });
+  assert.equal(revoke.status, 200);
+  assert.deepEqual(await revoke.json(), { ok: true, deleted: true });
+});

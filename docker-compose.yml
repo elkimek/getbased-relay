@@ -18,10 +18,10 @@ services:
       - SELF_PORT=4003
       - SELF_BIND=0.0.0.0
       - SELF_ENABLED=true
-      # Caddy overwrites this dedicated header from the socket peer. Inside
-      # Docker, requests arrive from the bridge gateway IP (not loopback), so
-      # X-Forwarded-For would be ignored and all users would share one bucket.
-      - SELF_CLIENT_IP_HEADER=x-getbased-client-ip
+      # Opt-in dedicated client-IP header for /self/* rate limiting. Only set
+      # SELF_CLIENT_IP_HEADER=x-getbased-client-ip in .env after configuring
+      # Caddy to overwrite X-Getbased-Client-IP on /self/* from the socket peer.
+      - SELF_CLIENT_IP_HEADER=${SELF_CLIENT_IP_HEADER:-}
       - CONTEXT_VERIFIER_ENABLED=true
       - CONTEXT_VERIFIER_SOCKET=/run/getbased-verifier/verifier.sock
       - CONTEXT_VERIFIER_TOKEN=${CONTEXT_VERIFIER_TOKEN:?set CONTEXT_VERIFIER_TOKEN in .env}

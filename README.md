@@ -81,7 +81,7 @@ All settings via environment variables. See [`.env.example`](.env.example) for t
 | `SELF_PORT` | `4003` | Owner-scoped self-service HTTP port |
 | `SELF_BIND` | `127.0.0.1` | Bind address for self-service port (set to `0.0.0.0` to expose directly without a reverse proxy) |
 | `SELF_ENABLED` | `true` | Set `false` to disable `/self/*` endpoints |
-| `SELF_CLIENT_IP_HEADER` | *(none)* | Dedicated proxy-overwritten client IP header for `/self/*` rate limiting (the supplied Compose stack sets `x-getbased-client-ip`) |
+| `SELF_CLIENT_IP_HEADER` | *(none)* | Dedicated proxy-overwritten client IP header for `/self/*` rate limiting (opt-in via `.env` once your reverse proxy overwrites `X-Getbased-Client-IP` on `/self/*`) |
 | `CONTEXT_VERIFIER_PORT` | `4004` | Private Agent Access proof-verification port |
 | `CONTEXT_VERIFIER_BIND` | `127.0.0.1` | Verifier TCP bind address when a Unix socket is not configured |
 | `CONTEXT_VERIFIER_SOCKET` | *(none)* | Unix socket path; takes precedence over TCP and is used by the supplied compose deployment |
@@ -120,7 +120,7 @@ transports: [{ type: "WebSocket", url: "wss://your-relay.example.com" }]
 
 **Auth scheme.** `signature = HMAC-SHA256(writeKey, "{context}:{ownerId}:{timestamp}").hex()` where `context` is `"compact"` or `"storage"`. The relay looks up the writeKey in its `evolu_writeKey` table (the same secret the Evolu client already holds for pushes), recomputes the HMAC, and timing-safe-compares. The timestamp must be within ±5 minutes of server time. All auth failures return a uniform `401 unauthorized` to avoid an owner-existence oracle.
 
-**Rate limit.** Per-IP token bucket caps `/self/compact-owner` at 10 requests/minute and `/self/owner-storage` at 60 requests/minute. Excess returns `429` with a `Retry-After` header. When `SELF_CLIENT_IP_HEADER` is configured (the supplied Compose stack sets `x-getbased-client-ip`), the limiter trusts only that validated IP header so Docker-bridged proxy traffic keeps per-client buckets; otherwise, for a native reverse proxy on loopback, it trusts a valid IP from the leftmost `X-Forwarded-For` entry.
+**Rate limit.** Per-IP token bucket caps `/self/compact-owner` at 10 requests/minute and `/self/owner-storage` at 60 requests/minute. Excess returns `429` with a `Retry-After` header. When `SELF_CLIENT_IP_HEADER` is configured (set `SELF_CLIENT_IP_HEADER=x-getbased-client-ip` in `.env` **only after** configuring your reverse proxy to overwrite `X-Getbased-Client-IP` from the socket peer on `/self/*`), the limiter trusts only that validated IP header so Docker-bridged proxy traffic keeps per-client buckets; otherwise, for a native reverse proxy on loopback, it trusts a valid IP from the leftmost `X-Forwarded-For` entry.
 
 **Log coalescing.** Repeated unauthorized requests with the same `(ownerId, IP, reason)` are logged once on first occurrence; further hits within 60 s suppress, and a `self.coalesced_unauthorized` summary fires on window expiry if the count exceeded 1. Stops a flood from filling the log without losing the first signal of any abuse pattern.
 
@@ -135,7 +135,9 @@ sync.example.com {
 }
 
 self.example.com {
-    reverse_proxy localhost:4003
+    reverse_proxy 127.0.0.1:4003 {
+        header_up X-Getbased-Client-IP {http.request.remote.host}
+    }
 }
 ```
 

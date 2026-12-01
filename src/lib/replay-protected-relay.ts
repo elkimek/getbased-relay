@@ -50,6 +50,7 @@ import type { Logger } from "./logger.js";
 export interface ReplayProtectedRelayConfig extends RelayConfig {
   readonly port?: Port;
   readonly pingInterval?: PositiveDuration;
+  readonly maxSubscriptionsPerConnection?: number;
   /** Retained for deployment compatibility; Logger applies the actual level. */
   readonly enableLogging?: boolean;
 }
@@ -66,6 +67,7 @@ export const createReplayProtectedRelay = ({
   isOwnerAllowed,
   isOwnerWithinQuota,
   pingInterval = "30s",
+  maxSubscriptionsPerConnection = 1000,
 }: ReplayProtectedRelayConfig): Task<Relay, never, ReplayProtectedRelayDeps> =>
   async (run) => {
     await using disposer = new AsyncDisposableStack();
@@ -132,7 +134,6 @@ export const createReplayProtectedRelay = ({
         }),
     );
     const ownerSocketRelation = createRelation<OwnerId, WebSocket>();
-    const maxSubscriptionsPerConnection = 1000;
 
     // Paused connections cannot answer pings while their requests are served.
     // Buffered replies and incoming data also keep slow paths alive.
@@ -290,6 +291,7 @@ export const createReplayProtectedRelay = ({
               ownerId,
               limit: maxSubscriptionsPerConnection,
             });
+            ws.close(1008, "Subscription limit exceeded");
             return;
           }
           ownerSocketRelation.add(ownerId, ws);

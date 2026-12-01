@@ -431,3 +431,24 @@ for (const count of [2, 128]) test(`a stale peer with compacted history reaches 
   } finally {db.close();}
  });
 });
+
+test("exceeding maxSubscriptionsPerConnection closes the socket with 1008", async () => {
+  await withRelay(async ({ connect }) => {
+    const socket = await connect();
+    const o1 = Buffer.alloc(16, 11).toString("base64url");
+    const o2 = Buffer.alloc(16, 12).toString("base64url");
+    const o3 = Buffer.alloc(16, 13).toString("base64url");
+    await send(socket, request([], true, o1));
+    await send(socket, request([], true, o2));
+    // Re-subscribing to an already-subscribed owner stays within cap.
+    await send(socket, request([], true, o1));
+
+    let gotMessageAfterCap = false;
+    socket.on("message", () => { gotMessageAfterCap = true; });
+    const closed = once(socket, "close", { signal: AbortSignal.timeout(3000) });
+    socket.send(request([], true, o3));
+    const [code] = await closed;
+    assert.equal(code, 1008);
+    assert.equal(gotMessageAfterCap, false, "refused subscription must not send a normal protocol response");
+  }, { maxSubscriptionsPerConnection: 2 });
+});

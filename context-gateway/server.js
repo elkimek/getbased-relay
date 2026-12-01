@@ -64,8 +64,13 @@ function safeReadJson(path, fallback) {
 
 function atomicWriteJson(path, value) {
   const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, JSON.stringify(value));
-  renameSync(tmp, path);
+  try {
+    writeFileSync(tmp, JSON.stringify(value));
+    renameSync(tmp, path);
+  } catch (error) {
+    try { rmSync(tmp, { force: true }); } catch {}
+    throw error;
+  }
 }
 
 function readTokenMap() {
@@ -417,21 +422,27 @@ async function handleDeleteContext(req, res, tokenHash) {
     json(res, tooLarge ? 413 : 400, { error: tooLarge ? 'Payload too large' : 'Invalid JSON' }, tooLarge);
     return;
   }
+  const profileId = data.profileId || 'default';
+  if (!isValidProfileId(profileId)) {
+    json(res, 400, { error: 'Invalid profileId — must be [a-zA-Z0-9_-]+' });
+    return;
+  }
   const initialMap = readTokenMap();
   const initialMapping = Object.hasOwn(initialMap, tokenHash) ? initialMap[tokenHash] : null;
   if (!initialMapping?.ownerId) {
     json(res, 200, { ok: true, deleted: false });
     return;
   }
-  // Delete MUST sign an empty context for the default profile so a captured
-  // POST upload signature (which always signs non-empty context) can never be
-  // replayed to revoke a token or delete an owner's contexts.
+  // Delete MUST sign an empty context so a captured POST upload signature
+  // (which always signs non-empty context) can never be replayed to revoke a
+  // token or delete an owner's contexts, while preserving the caller's signed
+  // profileId for non-default profile revocations.
   const proof = await verifyOwnerSignature({
     ownerId: data.ownerId,
     timestamp: Number(data.timestamp),
     signature: data.signature,
     tokenHash,
-    profileId: 'default',
+    profileId,
     context: '',
   });
   if (!proof.ok || proof.ownerId !== initialMapping.ownerId) {
