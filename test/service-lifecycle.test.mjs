@@ -42,6 +42,22 @@ async function start(dataDir, relayPort, adminPort) {
   return { child, exited };
 }
 
+function nextBinaryMessage(socket, timeoutMs = 3000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      socket.off("message", onMessage);
+      reject(new Error("Timed out waiting for binary message"));
+    }, timeoutMs);
+    const onMessage = (data, isBinary) => {
+      if (!isBinary) return;
+      clearTimeout(timer);
+      socket.off("message", onMessage);
+      resolve(data);
+    };
+    socket.on("message", onMessage);
+  });
+}
+
 test("service reports readiness, preserves data across restart, and shuts down cleanly", async () => {
   const dir = mkdtempSync(join(tmpdir(), "relay-service-"));
   const [relayPort, adminPort] = await unusedPorts();
@@ -57,7 +73,7 @@ test("service reports readiness, preserves data across restart, and shuts down c
       messageType: MessageType.Request, writeKey: Buffer.alloc(16, 2),
     });
     frame.addMessage({ timestamp: { millis: 1000, counter: 0, nodeId: "0011223344556677" }, change: Buffer.alloc(80) });
-    const ack = once(socket, "message", { signal: AbortSignal.timeout(3000) });
+    const ack = nextBinaryMessage(socket);
     socket.send(frame.unwrap()); await ack;
     const closed = once(socket, "close", { signal: AbortSignal.timeout(3000) });
     running.child.kill("SIGTERM"); await closed;
@@ -98,9 +114,9 @@ test("storage write errors roll back, do not broadcast, and recover after repair
       messageType: MessageType.Response, errorCode,
     }).unwrap());
     const send = async (connection, frame) => {
-      const ack = once(connection, "message", { signal: AbortSignal.timeout(3000) });
+      const ack = nextBinaryMessage(connection);
       connection.send(frame);
-      return (await ack)[0];
+      return await ack;
     };
     subscriber = new WebSocket(`ws://127.0.0.1:${relayPort}`);
     await once(subscriber, "open", { signal: AbortSignal.timeout(3000) });
@@ -110,7 +126,7 @@ test("storage write errors roll back, do not broadcast, and recover after repair
     });
     assert.deepEqual(await send(subscriber, subscription.unwrap()), response(ProtocolErrorCode.NoError));
     const broadcasts = [];
-    subscriber.on("message", frame => broadcasts.push(frame));
+    subscriber.on("message", (frame, isBinary) => { if (isBinary) broadcasts.push(frame); });
     // Restore the same table and indexes after the injected failure. There are
     // no timestamps yet, so this repair loses no data in the synthetic DB.
     const timestampSchema = db.prepare(
@@ -134,9 +150,9 @@ test("storage write errors roll back, do not broadcast, and recover after repair
 
     for (const { sql } of timestampSchema) db.exec(sql);
     assert.equal((await fetch(`http://127.0.0.1:${adminPort}/health`)).status, 200);
-    const delivered = once(subscriber, "message", { signal: AbortSignal.timeout(3000) });
+    const delivered = nextBinaryMessage(subscriber);
     assert.deepEqual(await send(socket, request), response(ProtocolErrorCode.NoError));
-    assert.equal((await delivered)[0].includes(Buffer.alloc(80)), true);
+    assert.equal((await delivered).includes(Buffer.alloc(80)), true);
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM evolu_message").get().n, 1);
     assert.equal(db.prepare("SELECT storedBytes FROM evolu_usage").get().storedBytes, 80);
     assert.equal(broadcasts.length, 1);

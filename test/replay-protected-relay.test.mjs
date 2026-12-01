@@ -11,7 +11,7 @@ import { WebSocket } from "ws";
 import Database from "better-sqlite3";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
-  createProtocolMessageForSync, applyProtocolMessageAsClient, createProtocolMessageBuffer, createTimestampsBuffer, InfiniteUpperBound, MessageType, RangeType, SubscriptionFlags,
+  createProtocolMessageForSync, applyProtocolMessageAsClient, createProtocolMessageBuffer, createTimestampsBuffer, InfiniteUpperBound, MessageType, ProtocolErrorCode, RangeType, SubscriptionFlags,
 } from "@evolu/common/local-first";
 import {memoryStorage} from "./helpers/replay-memory-storage.mjs";
 import { compactOwner } from "../dist/lib/compact-owner.js";
@@ -104,10 +104,25 @@ function request(messages = [], subscribe = false, owner = ownerId, key = writeK
   for (const message of messages) frame.addMessage(message);
   return frame.unwrap();
 }
+function nextBinaryMessage(socket, timeoutMs = 3000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      socket.off("message", onMessage);
+      reject(new Error("Timed out waiting for binary message"));
+    }, timeoutMs);
+    const onMessage = (data, isBinary) => {
+      if (!isBinary) return;
+      clearTimeout(timer);
+      socket.off("message", onMessage);
+      resolve(data);
+    };
+    socket.on("message", onMessage);
+  });
+}
 async function send(socket, frame) {
-  const response = once(socket, "message", { signal: AbortSignal.timeout(3000) });
+  const response = nextBinaryMessage(socket);
   socket.send(frame);
-  return (await response)[0];
+  return await response;
 }
 
 test("Evolu 8.7 wire fixture is persisted with the original owner key", async () => {
@@ -133,13 +148,13 @@ test("compaction filters replay-only and mixed broadcasts and still sends fresh 
       const subscriber = await connect();
       await send(subscriber, request([], true));
       const broadcasts = [];
-      subscriber.on("message", frame => broadcasts.push(frame));
+      subscriber.on("message", (frame, isBinary) => { if (isBinary) broadcasts.push(frame); });
       await send(writer, request([oldMessage]));
       await sleep(40);
       assert.equal(broadcasts.length, 0, "an all-replay batch must not be broadcast");
-      const delivered = once(subscriber, "message", { signal: AbortSignal.timeout(3000) });
+      const delivered = nextBinaryMessage(subscriber);
       await send(writer, request([oldMessage, freshMessage]));
-      const [frame] = await delivered;
+      const frame = await delivered;
       assert.equal(frame.includes(Buffer.alloc(80, 3)), false);
       assert.equal(frame.includes(Buffer.alloc(64, 4)), true);
       assert.equal(db.prepare("SELECT COUNT(*) AS n FROM evolu_message").get().n, 1);
@@ -154,7 +169,7 @@ test("quota-rejected writes are neither persisted nor broadcast", async () => {
     const subscriber = await connect();
     await send(subscriber, request([], true));
     let broadcasts = 0;
-    subscriber.on("message", () => broadcasts++);
+    subscriber.on("message", (_frame, isBinary) => { if (isBinary) broadcasts++; });
     await send(await connect(), request([freshMessage]));
     await sleep(40);
     assert.equal(broadcasts, 0);
@@ -237,7 +252,8 @@ test("one connection keeps request order while other peers and heartbeats progre
       const pipeline = await connect();
       const replies = [];
       const completed = Promise.withResolvers();
-      pipeline.on("message", frame => {
+      pipeline.on("message", (frame, isBinary) => {
+        if (!isBinary) return;
         replies.push(frame);
         if (replies.length === 2) completed.resolve();
       });
@@ -270,7 +286,7 @@ test("a connection waits for its reply write before serving another request", { 
   let hold = true;
   const originalSend = WebSocket.prototype.send;
   const sendMock = mock.method(WebSocket.prototype, "send", function (data, options, callback) {
-    if (this._isServer && hold) {
+    if (this._isServer && hold && options?.binary === true && typeof callback === "function") {
       return originalSend.call(this, data, options, error => {
         release = () => callback?.(error);
         written.resolve();
@@ -289,7 +305,7 @@ test("a connection waits for its reply write before serving another request", { 
       try {
         assert.equal(db.prepare("SELECT COUNT(*) AS n FROM evolu_message").get().n, 0,
           "the next request must wait for the previous send callback");
-        const reply = once(socket, "message", { signal: AbortSignal.timeout(3000) });
+        const reply = nextBinaryMessage(socket);
         hold = false; release();
         await reply;
         assert.equal(db.prepare("SELECT COUNT(*) AS n FROM evolu_message").get().n, 1);
@@ -341,7 +357,7 @@ test("closing a connection cancels a held reply and discards queued writes befor
   let hold = true;
   const originalSend = WebSocket.prototype.send;
   const sendMock = mock.method(WebSocket.prototype, "send", function (data, options, callback) {
-    if (this._isServer && hold && typeof callback === "function") {
+    if (this._isServer && hold && options?.binary === true && typeof callback === "function") {
       serverSocket = this;
       return originalSend.call(this, data, options, error => {
         release = () => callback(error);
@@ -444,11 +460,48 @@ test("exceeding maxSubscriptionsPerConnection closes the socket with 1008", asyn
     await send(socket, request([], true, o1));
 
     let gotMessageAfterCap = false;
-    socket.on("message", () => { gotMessageAfterCap = true; });
+    socket.on("message", (_frame, isBinary) => { if (isBinary) gotMessageAfterCap = true; });
     const closed = once(socket, "close", { signal: AbortSignal.timeout(3000) });
     socket.send(request([], true, o3));
     const [code] = await closed;
     assert.equal(code, 1008);
     assert.equal(gotMessageAfterCap, false, "refused subscription must not send a normal protocol response");
   }, { maxSubscriptionsPerConnection: 2 });
+});
+
+test("relay sends empty text heartbeat on connect and ping, and supports deleteOwner", async () => {
+  await withRelay(async ({ connect, relay, run }) => {
+    const heartbeats = [];
+    const socket = new WebSocket(`ws://127.0.0.1:${relay.port}`);
+    socket.on("message", (data, isBinary) => {
+      if (!isBinary && data.length === 0) heartbeats.push(Date.now());
+    });
+    await once(socket, "open", { signal: AbortSignal.timeout(3000) });
+    await send(socket, request([oldMessage], true));
+    await sleep(90);
+    assert.ok(heartbeats.length >= 2, `expected initial + ping heartbeats, got ${heartbeats.length}`);
+
+    const db = new Database("evolu-relay.db");
+    try {
+      compactOwner(db, ownerBytes);
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM getbased_compacted_timestamp").get().n, 1);
+
+      // Wrong writeKey on compacted replay must return WriteKeyError.
+      const wrongKey = Buffer.alloc(16, 99);
+      const reply = await send(socket, request([oldMessage], false, ownerId, wrongKey));
+      const expectedErr = Buffer.from(createProtocolMessageBuffer(ownerId, {
+        messageType: MessageType.Response, errorCode: ProtocolErrorCode.WriteKeyError,
+      }).unwrap());
+      assert.deepEqual(Buffer.from(reply), expectedErr);
+
+      // deleteOwner removes all owner data + tombstones and closes subscribed sockets.
+      const closed = once(socket, "close", { signal: AbortSignal.timeout(3000) });
+      const deleted = await run(relay.deleteOwner(ownerId));
+      assert.equal(deleted.ok, true);
+      const [closeCode] = await closed;
+      assert.equal(closeCode, 1000);
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM evolu_writeKey WHERE ownerId = ?").get(ownerBytes).n, 0);
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM getbased_compacted_timestamp WHERE ownerId = ?").get(ownerBytes).n, 0);
+    } finally { db.close(); }
+  }, { pingInterval: "40ms" });
 });

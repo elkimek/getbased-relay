@@ -3,8 +3,9 @@
 // replay guard directly around the upstream SQLite storage. Protocol parsing,
 // reconciliation, encryption, persistence, and task lifetimes remain Evolu
 // implementations.
-// Adapter safeguards follow @evolu/nodejs 4.4.3: heartbeat activity, broadcast
-// backlog, request fairness/backpressure, HTTP health, and shutdown guards.
+// Adapter safeguards follow @evolu/nodejs 4.6.1: heartbeat activity + text
+// heartbeat frames, broadcast backlog, request fairness/backpressure, HTTP
+// health, owner deletion, and shutdown guards.
 
 import {
   assert,
@@ -12,6 +13,7 @@ import {
   createRelation,
   createSqlite,
   daemon,
+  durationToMillis,
   Name,
   ok,
   Port,
@@ -33,11 +35,13 @@ import {
   createProtocolMessageBuffer,
   defaultProtocolMessageMaxSize,
   MessageType,
+  ownerIdToOwnerIdBytes,
   parseOwnerIdFromOwnerWebSocketTransportUrl,
+  relayHeartbeatInterval,
   type ApplyProtocolMessageAsRelayOptions,
   type Relay,
   type RelayConfig,
-  type StorageDep,
+  type RelayStorageDep,
 } from "@evolu/common/local-first";
 import type { RelayDeps } from "@evolu/nodejs";
 import { once } from "node:events";
@@ -70,6 +74,10 @@ export const createReplayProtectedRelay = ({
   maxSubscriptionsPerConnection = 1000,
 }: ReplayProtectedRelayConfig): Task<Relay, never, ReplayProtectedRelayDeps> =>
   async (run) => {
+    assert(
+      durationToMillis(pingInterval) <= relayHeartbeatInterval,
+      "pingInterval must be at most relayHeartbeatInterval",
+    );
     await using disposer = new AsyncDisposableStack();
     const { logger } = run.deps;
     const relayConsole = run.deps.console;
@@ -147,6 +155,9 @@ export const createReplayProtectedRelay = ({
         }
         activeSockets.delete(client);
         client.ping();
+        // WebSocket clients answer pings without telling JavaScript, so clients
+        // from @evolu/common 8.26+ watch this empty text frame instead.
+        client.send("");
       }
       pingTimeoutId = run.deps.time.setTimeout(pingClients, pingInterval);
     };
@@ -248,6 +259,9 @@ export const createReplayProtectedRelay = ({
 
     wss.on("connection", (ws, request) => {
       const replaySession = replayGuard.createSession();
+      // First heartbeat frame notifies newer Evolu clients immediately; older
+      // clients ignore empty text frames.
+      ws.send("");
       activeSockets.add(ws);
       const markActive = () => activeSockets.add(ws);
       request.socket.on("data", markActive);
@@ -317,7 +331,7 @@ export const createReplayProtectedRelay = ({
       // still deliver several messages, so keep those in arrival order.
       const requests: Uint8Array[] = [];
       let stopServing: (() => void) | undefined;
-      const serveRequests: Task<void, never, StorageDep> = async (processingRun) => {
+      const serveRequests: Task<void, never, RelayStorageDep> = async (processingRun) => {
         try {
           while (requests.length > 0) {
             await processingRun.ok(yieldNow);
@@ -411,6 +425,18 @@ export const createReplayProtectedRelay = ({
 
     return ok({
       port: address.port,
+      deleteOwner: (ownerId) => async (deleteRun) => {
+        const result = await deleteRun(
+          storage.deleteOwner(ownerIdToOwnerIdBytes(ownerId)),
+        );
+        if (!result.ok) return result;
+        for (const socket of ownerSocketRelation.iterateB(ownerId)) {
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.close(1000, "Evolu Relay deleted the owner");
+          }
+        }
+        return ok();
+      },
       [Symbol.asyncDispose]: () => disposables.disposeAsync(),
     });
   };

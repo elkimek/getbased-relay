@@ -8,11 +8,11 @@ Built for [getbased](https://github.com/elkimek/get-based), a blood work dashboa
 
 ## Evolu compatibility
 
-Evolu is an npm dependency here, not vendored source. The current checkout pins `@evolu/common` 8.24.1 and `@evolu/nodejs` 4.4.3 together. `package-lock.json` records the exact dependency tree used by `npm ci` and the Docker build. The table below records the dependency versions for each release.
+Evolu is an npm dependency here, not vendored source. The current checkout pins `@evolu/common` 8.30.0 and `@evolu/nodejs` 4.6.1 together. `package-lock.json` records the exact dependency tree used by `npm ci` and the Docker build. The table below records the dependency versions for each release.
 
 | Relay | `@evolu/common` | `@evolu/nodejs` | Node.js |
 |---|---:|---:|---:|
-| Unreleased | `8.24.1` | `4.4.3` | >= 24.20.0 |
+| Unreleased | `8.30.0` | `4.6.1` | >= 24.20.0 |
 | v2.0.2 | `^8.18.0` (locked to 8.18.0) | `^4.2.0` (locked to 4.2.0) | >= 24.20.0 |
 | v2.0.1 | `^8.14.0` (locked to 8.14.0) | `^4.1.0` (locked to 4.1.0) | >= 24.20.0 |
 | v2.0.0 | `^8.9.0` (locked to 8.9.0) | `^3.2.0` (locked to 3.2.0) | >= 24.20.0 |
