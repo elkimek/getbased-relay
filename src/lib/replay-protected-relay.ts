@@ -50,6 +50,7 @@ import type { Logger } from "./logger.js";
 export interface ReplayProtectedRelayConfig extends RelayConfig {
   readonly port?: Port;
   readonly pingInterval?: PositiveDuration;
+  readonly maxSubscriptionsPerConnection?: number;
   /** Retained for deployment compatibility; Logger applies the actual level. */
   readonly enableLogging?: boolean;
 }
@@ -66,6 +67,7 @@ export const createReplayProtectedRelay = ({
   isOwnerAllowed,
   isOwnerWithinQuota,
   pingInterval = "30s",
+  maxSubscriptionsPerConnection = 1000,
 }: ReplayProtectedRelayConfig): Task<Relay, never, ReplayProtectedRelayDeps> =>
   async (run) => {
     await using disposer = new AsyncDisposableStack();
@@ -281,6 +283,17 @@ export const createReplayProtectedRelay = ({
       };
       const options: ApplyProtocolMessageAsRelayOptions = {
         subscribe: (ownerId) => {
+          if (
+            !ownerSocketRelation.has(ownerId, ws) &&
+            ownerSocketRelation.aCountForB(ws) >= maxSubscriptionsPerConnection
+          ) {
+            relayConsole.warn("[relay]", "subscription limit exceeded", {
+              ownerId,
+              limit: maxSubscriptionsPerConnection,
+            });
+            ws.close(1008, "Subscription limit exceeded");
+            return;
+          }
           ownerSocketRelation.add(ownerId, ws);
           relayConsole.log("[relay]", "subscribe", {
             ownerId,

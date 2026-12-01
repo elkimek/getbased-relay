@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { connect as netConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import Database from "better-sqlite3";
+import { createAdminServer } from "../dist/lib/admin-server.js";
 import { createQuotaChecker } from "../dist/lib/quota.js";
 import { createMetrics } from "../dist/lib/metrics.js";
 import { createOwnerTracker } from "../dist/lib/owner-tracker.js";
@@ -101,5 +103,88 @@ test("configuration rejects truncated integers and out-of-range ports", () => {
   } finally {
     if (original === undefined) delete process.env.RELAY_PORT;
     else process.env.RELAY_PORT = original;
+  }
+});
+
+test("configuration validates LOG_LEVEL, LOG_FORMAT, and SELF_CLIENT_IP_HEADER", () => {
+  const saved = {
+    LOG_LEVEL: process.env.LOG_LEVEL,
+    LOG_FORMAT: process.env.LOG_FORMAT,
+    SELF_CLIENT_IP_HEADER: process.env.SELF_CLIENT_IP_HEADER,
+  };
+  try {
+    process.env.LOG_LEVEL = "verbose";
+    assert.throws(loadConfig, /LOG_LEVEL/);
+    delete process.env.LOG_LEVEL;
+
+    process.env.LOG_FORMAT = "yaml";
+    assert.throws(loadConfig, /LOG_FORMAT/);
+    delete process.env.LOG_FORMAT;
+
+    process.env.SELF_CLIENT_IP_HEADER = "bad header!";
+    assert.throws(loadConfig, /SELF_CLIENT_IP_HEADER/);
+
+    process.env.SELF_CLIENT_IP_HEADER = "X-Getbased-Client-IP";
+    assert.equal(loadConfig().selfClientIpHeader, "x-getbased-client-ip");
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test("logger prevents payload fields from clobbering ts, level, or event", () => {
+  const lines = [];
+  const original = process.stdout.write;
+  process.stdout.write = (chunk) => { lines.push(JSON.parse(String(chunk))); return true; };
+  try {
+    const log = createLogger({ logLevel: "info", logFormat: "json", enableEvoluLogging: false });
+    log.emit("info", "relay.test", { event: "spoofed", level: "debug", ts: "fake", extra: 1 });
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].event, "relay.test");
+    assert.equal(lines[0].level, "info");
+    assert.notEqual(lines[0].ts, "fake");
+    assert.equal(lines[0].extra, 1);
+  } finally { process.stdout.write = original; }
+});
+
+test("admin server rejects malformed protocol-relative URLs without crashing", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-admin-"));
+  const adminPort = 18000 + Math.floor(Math.random() * 1000);
+  const cfg = {
+    relayPort: 4000, adminPort, selfPort: 4003, selfBind: "127.0.0.1", selfEnabled: false,
+    selfClientIpHeader: null, contextVerifierPort: 4004, contextVerifierBind: "127.0.0.1",
+    contextVerifierSocket: null, contextVerifierEnabled: false, contextVerifierToken: null,
+    relayName: "relay", dataDir: dir, quotaPerOwnerBytes: 1000, quotaGlobalBytes: 2000,
+    maxCompactedTimestampsPerOwner: 100, maxCompactedTimestampsGlobal: 500,
+    ownerTtlDays: 90, logLevel: "error", logFormat: "json", enableEvoluLogging: false, adminToken: null,
+  };
+  const metrics = createMetrics(cfg, logger);
+  const tracker = createOwnerTracker(cfg, logger);
+  const admin = createAdminServer(cfg, { emit() {}, getCurrentConnections: () => 0 }, metrics, tracker, () => true);
+  try {
+    await admin.start();
+    const statusLine = await new Promise((resolve, reject) => {
+      const sock = netConnect(adminPort, "127.0.0.1", () => {
+        sock.end("GET //: HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      });
+      let raw = "";
+      sock.on("data", chunk => { raw += chunk.toString("utf8"); });
+      sock.on("error", reject);
+      sock.on("close", () => resolve(raw.split("\r\n")[0]));
+    });
+    assert.match(statusLine, /^HTTP\/1\.1 400 /);
+    const health = await fetch(`http://127.0.0.1:${adminPort}/health`);
+    assert.equal(health.status, 200);
+    assert.equal(health.headers.get("cache-control"), "no-store");
+    assert.equal(health.headers.get("x-content-type-options"), "nosniff");
+    const m = await (await fetch(`http://127.0.0.1:${adminPort}/metrics`)).json();
+    assert.equal(m.owners.compactedTimestamps, 0);
+  } finally {
+    await admin.stop();
+    tracker.stop();
+    metrics.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

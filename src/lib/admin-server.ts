@@ -51,16 +51,22 @@ export function createAdminServer(
     return checkAuth(req);
   }
 
+  function writeJson(res: ServerResponse, status: number, body: unknown, pretty = false): void {
+    res.writeHead(status, {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    });
+    res.end(pretty ? JSON.stringify(body, null, 2) : JSON.stringify(body));
+  }
+
   function handleHealth(_req: IncomingMessage, res: ServerResponse): void {
     const ready = isReady();
-    res.writeHead(ready ? 200 : 503, { "Content-Type": "application/json" });
-    res.end(
-      JSON.stringify({
-        status: ready ? "ok" : "unhealthy",
-        uptime: Math.floor((Date.now() - startTime) / 1000),
-        version: pkg.version,
-      }),
-    );
+    writeJson(res, ready ? 200 : 503, {
+      status: ready ? "ok" : "unhealthy",
+      uptime: Math.floor((Date.now() - startTime) / 1000),
+      version: pkg.version,
+    });
   }
 
   // POST /compact-owner?ownerId=<base64url-22-char>
@@ -78,12 +84,9 @@ export function createAdminServer(
   ): Promise<void> {
     const ownerIdStr = url.searchParams.get("ownerId");
     if (!ownerIdStr || ownerIdStr.length !== 22) {
-      res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          error: "ownerId query param required (22-char base64url Evolu OwnerId)",
-        }),
-      );
+      writeJson(res, 400, {
+        error: "ownerId query param required (22-char base64url Evolu OwnerId)",
+      });
       return;
     }
     let ownerId: Buffer;
@@ -93,12 +96,9 @@ export function createAdminServer(
         throw new Error("ownerId must be canonical base64url");
       }
     } catch (e) {
-      res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          error: `Invalid ownerId: ${(e as Error).message}`,
-        }),
-      );
+      writeJson(res, 400, {
+        error: `Invalid ownerId: ${(e as Error).message}`,
+      });
       return;
     }
     const dbPath = join(config.dataDir, `${config.relayName}.db`);
@@ -118,8 +118,7 @@ export function createAdminServer(
         ownerId: ownerIdStr,
         ...result,
       });
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ownerId: ownerIdStr, ...result }, null, 2));
+      writeJson(res, 200, { ownerId: ownerIdStr, ...result }, true);
     } catch (e) {
       logger.emit("warn", "admin.compact_owner_failed", {
         ownerId: ownerIdStr,
@@ -127,8 +126,7 @@ export function createAdminServer(
       });
       // Don't leak the raw error message (which can include the DB filesystem
       // path) over the wire — keep the detail in the structured log only.
-      res.writeHead(500, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "compact_failed" }));
+      writeJson(res, 500, { error: "compact_failed" });
     }
   }
 
@@ -151,32 +149,40 @@ export function createAdminServer(
         total: metrics.getOwnerCount(),
         stale: stale.length,
         totalStoredBytes: metrics.getTotalStoredBytes(),
+        compactedTimestamps: metrics.getCompactedTimestampCount(),
       },
       perOwner: owners,
       disk: { dbFileSizeBytes: metrics.getDbFileSize() },
       quota: {
         perOwnerBytes: config.quotaPerOwnerBytes,
         globalBytes: config.quotaGlobalBytes,
+        maxCompactedTimestampsPerOwner: config.maxCompactedTimestampsPerOwner,
+        maxCompactedTimestampsGlobal: config.maxCompactedTimestampsGlobal,
       },
     };
 
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify(body, null, 2));
+    writeJson(res, 200, body, true);
   }
 
   const server = createServer((req, res) => {
-    const url = new URL(
-      req.url ?? "/",
-      `http://localhost:${config.adminPort}`,
-    );
+    const rawUrl = req.url ?? "/";
+    let url: URL;
+    try {
+      if (!rawUrl.startsWith("/") || rawUrl.startsWith("//")) {
+        throw new Error("Invalid request target");
+      }
+      url = new URL(rawUrl, `http://localhost:${config.adminPort}`);
+    } catch {
+      writeJson(res, 400, { error: "Invalid request URL" });
+      return;
+    }
 
     if (req.method === "GET" && url.pathname === "/health") {
       return handleHealth(req, res);
     }
 
     if (!checkAuth(req)) {
-      res.writeHead(401, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Unauthorized" }));
+      writeJson(res, 401, { error: "Unauthorized" });
       return;
     }
 
@@ -189,21 +195,21 @@ export function createAdminServer(
       // ADMIN_TOKEN is unset. checkAuth above would have already passed in
       // that mode, so re-gate here.
       if (!checkAuthStrict(req)) {
-        res.writeHead(401, { "Content-Type": "application/json" });
-        res.end(
-          JSON.stringify({
-            error:
-              "ADMIN_TOKEN must be configured to use this endpoint",
-          }),
-        );
+        writeJson(res, 401, {
+          error: "ADMIN_TOKEN must be configured to use this endpoint",
+        });
         return;
       }
-      void handleCompactOwner(req, res, url);
+      void handleCompactOwner(req, res, url).catch((error: unknown) => {
+        logger.emit("error", "admin.request_failed", { error: String(error) });
+        if (!res.headersSent && !res.destroyed) {
+          writeJson(res, 500, { error: "request_failed" });
+        }
+      });
       return;
     }
 
-    res.writeHead(404, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ error: "Not found" }));
+    writeJson(res, 404, { error: "Not found" });
   });
 
   server.headersTimeout = 5000;

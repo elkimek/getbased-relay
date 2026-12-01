@@ -32,8 +32,11 @@ export function runStartupChecks(
   try {
     const fd = openSync(dbPath, "r");
     const header = Buffer.alloc(16);
-    readSync(fd, header, 0, 16, 0);
-    closeSync(fd);
+    try {
+      readSync(fd, header, 0, 16, 0);
+    } finally {
+      closeSync(fd);
+    }
     const magic = header.toString("ascii", 0, 15);
     if (magic !== "SQLite format 3") {
       logger.emit("error", "startup.invalid_db", { path: dbPath, magic });

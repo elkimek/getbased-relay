@@ -7,6 +7,7 @@ export interface RelayConfig {
   selfPort: number;
   selfBind: string;
   selfEnabled: boolean;
+  selfClientIpHeader: string | null;
   contextVerifierPort: number;
   contextVerifierBind: string;
   contextVerifierSocket: string | null;
@@ -16,11 +17,34 @@ export interface RelayConfig {
   dataDir: string;
   quotaPerOwnerBytes: number;
   quotaGlobalBytes: number;
+  maxCompactedTimestampsPerOwner: number;
+  maxCompactedTimestampsGlobal: number;
   ownerTtlDays: number;
   logLevel: "debug" | "info" | "warn" | "error";
   logFormat: "json" | "text";
   enableEvoluLogging: boolean;
   adminToken: string | null;
+}
+
+const VALID_LOG_LEVELS = new Set<RelayConfig["logLevel"]>(["debug", "info", "warn", "error"]);
+const VALID_LOG_FORMATS = new Set<RelayConfig["logFormat"]>(["json", "text"]);
+
+function envEnum<T extends string>(key: string, allowed: Set<T>, fallback: T): T {
+  const val = process.env[key];
+  if (val === undefined || val === "") return fallback;
+  if (!allowed.has(val as T)) {
+    throw new Error(`${key} must be one of ${[...allowed].join(", ")}, got: ${val}`);
+  }
+  return val as T;
+}
+
+function envHeaderName(key: string): string | null {
+  const val = process.env[key];
+  if (!val) return null;
+  if (!/^[a-z0-9-]+$/i.test(val)) {
+    throw new Error(`${key} must be a valid HTTP header name, got: ${val}`);
+  }
+  return val.toLowerCase();
 }
 
 function envInt(key: string, fallback: number): number {
@@ -64,6 +88,7 @@ export function loadConfig(): RelayConfig {
     selfPort: envPort("SELF_PORT", 4003),
     selfBind: envStr("SELF_BIND", "127.0.0.1"),
     selfEnabled: envBool("SELF_ENABLED", true),
+    selfClientIpHeader: envHeaderName("SELF_CLIENT_IP_HEADER"),
     // Private verification oracle for the optional context gateway. It
     // deliberately returns only yes/no so the gateway never needs the relay
     // database (and therefore can never read every owner's write key).
@@ -78,9 +103,11 @@ export function loadConfig(): RelayConfig {
     dataDir: resolve(envStr("DATA_DIR", "./data")),
     quotaPerOwnerBytes: envInt("QUOTA_PER_OWNER_MB", 10) * 1024 * 1024,
     quotaGlobalBytes: envInt("QUOTA_GLOBAL_MB", 1000) * 1024 * 1024,
+    maxCompactedTimestampsPerOwner: envInt("MAX_COMPACTED_TIMESTAMPS_PER_OWNER", 250_000),
+    maxCompactedTimestampsGlobal: envInt("MAX_COMPACTED_TIMESTAMPS_GLOBAL", 5_000_000),
     ownerTtlDays: envInt("OWNER_TTL_DAYS", 90),
-    logLevel: envStr("LOG_LEVEL", "info") as RelayConfig["logLevel"],
-    logFormat: envStr("LOG_FORMAT", "json") as RelayConfig["logFormat"],
+    logLevel: envEnum("LOG_LEVEL", VALID_LOG_LEVELS, "info"),
+    logFormat: envEnum("LOG_FORMAT", VALID_LOG_FORMATS, "json"),
     enableEvoluLogging: envBool("ENABLE_EVOLU_LOGGING", false),
     adminToken: process.env.ADMIN_TOKEN || null,
   };

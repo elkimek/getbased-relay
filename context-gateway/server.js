@@ -19,9 +19,12 @@ const VERIFY_TOKEN = process.env.CONTEXT_VERIFIER_TOKEN || '';
 const PORT = Number(process.env.CONTEXT_PORT || 4001);
 const BIND = process.env.CONTEXT_BIND || '127.0.0.1';
 const MAX_CONTEXT_BYTES = Number(process.env.AGENT_CONTEXT_MAX_PROFILE_BYTES || 512 * 1024);
+const MAX_PROFILES_META_BYTES = Number(process.env.AGENT_CONTEXT_MAX_PROFILES_META_BYTES || 16 * 1024);
 const OWNER_QUOTA_BYTES = Number(process.env.AGENT_CONTEXT_OWNER_QUOTA_BYTES || 5 * 1024 * 1024);
 const MAX_PROFILES_PER_OWNER = Number(process.env.AGENT_CONTEXT_MAX_PROFILES || 20);
 const MAX_TOKENS_PER_OWNER = Number(process.env.AGENT_CONTEXT_MAX_TOKENS || 3);
+const MAX_PROFILE_ID_LENGTH = 128;
+const RESERVED_PROFILE_IDS = new Set(['__proto__', 'constructor', 'prototype']);
 const TIMESTAMP_WINDOW_MS = 5 * 60 * 1000;
 const RATE_LIMIT_PER_MINUTE = Number(process.env.CONTEXT_RATE_LIMIT_PER_MINUTE || 300);
 const CLIENT_IP_HEADER = /^[a-z0-9-]+$/i.test(process.env.CONTEXT_CLIENT_IP_HEADER || '')
@@ -35,9 +38,11 @@ const TOKEN_MAP_PATH = join(DATA_DIR, 'agent-token-map.json');
 const OWNER_DIR = join(DATA_DIR, 'owners');
 mkdirSync(OWNER_DIR, { recursive: true });
 
-function json(res, status, body) {
-  res.writeHead(status, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify(body));
+function json(res, status, body, closeAfter = false) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (closeAfter) headers.Connection = 'close';
+  res.writeHead(status, headers);
+  res.end(JSON.stringify(body), closeAfter ? () => { res.socket?.destroy(); } : undefined);
 }
 
 function sha256Hex(value) {
@@ -59,8 +64,13 @@ function safeReadJson(path, fallback) {
 
 function atomicWriteJson(path, value) {
   const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, JSON.stringify(value));
-  renameSync(tmp, path);
+  try {
+    writeFileSync(tmp, JSON.stringify(value));
+    renameSync(tmp, path);
+  } catch (error) {
+    try { rmSync(tmp, { force: true }); } catch {}
+    throw error;
+  }
 }
 
 function readTokenMap() {
@@ -86,8 +96,23 @@ function writeOwner(ownerId, owner) {
   atomicWriteJson(ownerPath(ownerId), owner);
 }
 
-function contextBytes(contexts) {
-  return Object.values(contexts || {}).reduce((n, value) => n + Buffer.byteLength(String(value || ''), 'utf8'), 0);
+function contextBytes(contexts, profiles = null) {
+  const contextsSize = Object.values(contexts || {}).reduce(
+    (n, value) => n + Buffer.byteLength(String(value || ''), 'utf8'),
+    0,
+  );
+  const profilesSize = profiles == null ? 0 : Buffer.byteLength(JSON.stringify(profiles), 'utf8');
+  return contextsSize + profilesSize;
+}
+
+function isValidProfileId(profileId) {
+  return (
+    typeof profileId === 'string' &&
+    profileId.length > 0 &&
+    profileId.length <= MAX_PROFILE_ID_LENGTH &&
+    !RESERVED_PROFILE_IDS.has(profileId) &&
+    /^[a-zA-Z0-9_-]+$/.test(profileId)
+  );
 }
 
 function decodeOwnerId(ownerId) {
@@ -220,19 +245,33 @@ function authToken(req) {
 
 function readBody(req, maxBytes) {
   return new Promise((resolve, reject) => {
-    let body = '';
+    const chunks = [];
     let bytes = 0;
+    let settled = false;
+    const fail = err => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     req.on('data', chunk => {
+      if (settled) return;
       bytes += chunk.length;
       if (bytes > maxBytes) {
-        reject(new Error('payload_too_large'));
-        req.destroy();
+        req.pause();
+        fail(new Error('payload_too_large'));
         return;
       }
-      body += chunk;
+      chunks.push(chunk);
     });
-    req.on('end', () => resolve(body));
-    req.on('error', reject);
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+    req.on('error', fail);
+    req.on('close', () => {
+      if (!req.complete) fail(new Error('request_aborted'));
+    });
   });
 }
 
@@ -248,10 +287,12 @@ async function readJsonObject(req, maxBytes, allowEmpty = false) {
 async function handlePostContext(req, res, token, tokenHash) {
   let data;
   try {
-    data = await readJsonObject(req, Math.max(MAX_CONTEXT_BYTES + 4096, 32 * 1024));
+    data = await readJsonObject(req, Math.max(MAX_CONTEXT_BYTES + MAX_PROFILES_META_BYTES + 4096, 32 * 1024));
   } catch (e) {
-    const msg = e?.message === 'payload_too_large' ? 'Payload too large' : 'Invalid JSON';
-    json(res, e?.message === 'payload_too_large' ? 413 : 400, { error: msg });
+    if (e?.message === 'request_aborted') return;
+    const tooLarge = e?.message === 'payload_too_large';
+    const msg = tooLarge ? 'Payload too large' : 'Invalid JSON';
+    json(res, tooLarge ? 413 : 400, { error: msg }, tooLarge);
     return;
   }
 
@@ -264,9 +305,19 @@ async function handlePostContext(req, res, token, tokenHash) {
     return;
   }
   const profileId = data.profileId || 'default';
-  if (typeof profileId !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(profileId)) {
+  if (!isValidProfileId(profileId)) {
     json(res, 400, { error: 'Invalid profileId — must be [a-zA-Z0-9_-]+' });
     return;
+  }
+  if (data.profiles !== undefined && data.profiles !== null) {
+    if (typeof data.profiles !== 'object' && typeof data.profiles !== 'string') {
+      json(res, 400, { error: 'Invalid profiles field' });
+      return;
+    }
+    if (Buffer.byteLength(JSON.stringify(data.profiles), 'utf8') > MAX_PROFILES_META_BYTES) {
+      json(res, 413, { error: 'Profiles metadata too large' });
+      return;
+    }
   }
 
   const proof = await verifyOwnerSignature({
@@ -284,7 +335,7 @@ async function handlePostContext(req, res, token, tokenHash) {
 
   const ownerId = proof.ownerId;
   const tokenMap = readTokenMap();
-  const existingMapping = tokenMap[tokenHash];
+  const existingMapping = Object.hasOwn(tokenMap, tokenHash) ? tokenMap[tokenHash] : null;
   if (existingMapping && existingMapping.ownerId !== ownerId) {
     json(res, 409, { error: 'token_owner_mismatch' });
     return;
@@ -292,7 +343,7 @@ async function handlePostContext(req, res, token, tokenHash) {
 
   const owner = readOwner(ownerId);
   const profiles = Object.keys(owner.contexts || {});
-  if (!owner.contexts[profileId] && profiles.length >= MAX_PROFILES_PER_OWNER) {
+  if (!Object.hasOwn(owner.contexts, profileId) && profiles.length >= MAX_PROFILES_PER_OWNER) {
     json(res, 409, { error: 'profile_limit_exceeded', maxProfiles: MAX_PROFILES_PER_OWNER });
     return;
   }
@@ -305,14 +356,15 @@ async function handlePostContext(req, res, token, tokenHash) {
   }
 
   const nextContexts = { ...owner.contexts, [profileId]: data.context };
-  const nextBytes = contextBytes(nextContexts);
+  const nextProfiles = data.profiles || owner.profiles || null;
+  const nextBytes = contextBytes(nextContexts, nextProfiles);
   if (nextBytes > OWNER_QUOTA_BYTES) {
     json(res, 413, { error: 'owner_quota_exceeded', ownerBytes: nextBytes, quotaBytes: OWNER_QUOTA_BYTES });
     return;
   }
 
   owner.contexts = nextContexts;
-  owner.profiles = data.profiles || owner.profiles || null;
+  owner.profiles = nextProfiles;
   owner.updatedAt = new Date().toISOString();
   owner.bytes = nextBytes;
   writeOwner(ownerId, owner);
@@ -324,7 +376,7 @@ async function handlePostContext(req, res, token, tokenHash) {
 
 function handleGetContext(req, res, token, tokenHash, url) {
   const tokenMap = readTokenMap();
-  const mapping = tokenMap[tokenHash];
+  const mapping = Object.hasOwn(tokenMap, tokenHash) ? tokenMap[tokenHash] : null;
   if (!mapping?.ownerId) {
     // Backward compatibility for pre-owner-bound token-keyed files.
     const legacyPath = legacyTokenFile(token);
@@ -344,7 +396,7 @@ function handleGetContext(req, res, token, tokenHash, url) {
   const owner = readOwner(mapping.ownerId);
   const requestedProfile = url.searchParams.get('profile');
   if (requestedProfile) {
-    const ctx = owner.contexts[requestedProfile];
+    const ctx = Object.hasOwn(owner.contexts, requestedProfile) ? owner.contexts[requestedProfile] : null;
     if (!ctx) {
       json(res, 404, { error: `Profile "${requestedProfile}" not found`, available: Object.keys(owner.contexts) });
       return;
@@ -352,7 +404,7 @@ function handleGetContext(req, res, token, tokenHash, url) {
     json(res, 200, { context: ctx, profileId: requestedProfile, profiles: owner.profiles, updatedAt: owner.updatedAt });
     return;
   }
-  const defaultKey = owner.contexts.default ? 'default' : Object.keys(owner.contexts)[0];
+  const defaultKey = Object.hasOwn(owner.contexts, 'default') ? 'default' : Object.keys(owner.contexts)[0];
   if (!defaultKey) {
     json(res, 404, { error: 'No context found for this token' });
     return;
@@ -364,27 +416,45 @@ async function handleDeleteContext(req, res, tokenHash) {
   let data;
   try {
     data = await readJsonObject(req, 4096, true);
-  } catch {
-    json(res, 400, { error: 'Invalid JSON' });
+  } catch (e) {
+    if (e?.message === 'request_aborted') return;
+    const tooLarge = e?.message === 'payload_too_large';
+    json(res, tooLarge ? 413 : 400, { error: tooLarge ? 'Payload too large' : 'Invalid JSON' }, tooLarge);
     return;
   }
-  const tokenMap = readTokenMap();
-  const mapping = tokenMap[tokenHash];
-  if (!mapping?.ownerId) {
+  const profileId = data.profileId || 'default';
+  if (!isValidProfileId(profileId)) {
+    json(res, 400, { error: 'Invalid profileId — must be [a-zA-Z0-9_-]+' });
+    return;
+  }
+  const initialMap = readTokenMap();
+  const initialMapping = Object.hasOwn(initialMap, tokenHash) ? initialMap[tokenHash] : null;
+  if (!initialMapping?.ownerId) {
     json(res, 200, { ok: true, deleted: false });
     return;
   }
+  // Delete MUST sign an empty context so a captured POST upload signature
+  // (which always signs non-empty context) can never be replayed to revoke a
+  // token or delete an owner's contexts, while preserving the caller's signed
+  // profileId for non-default profile revocations.
   const proof = await verifyOwnerSignature({
     ownerId: data.ownerId,
     timestamp: Number(data.timestamp),
     signature: data.signature,
     tokenHash,
-    profileId: data.profileId || 'default',
-    context: data.context || '',
+    profileId,
+    context: '',
   });
-  // Delete signs an empty context for a default profile. Keep failure closed.
-  if (!proof.ok || proof.ownerId !== mapping.ownerId) {
+  if (!proof.ok || proof.ownerId !== initialMapping.ownerId) {
     json(res, proof.status || 401, { error: proof.error || 'unauthorized' });
+    return;
+  }
+  // Re-read tokenMap after the async verification round-trip so concurrent
+  // uploads/revocations from other requests are not overwritten.
+  const tokenMap = readTokenMap();
+  const mapping = Object.hasOwn(tokenMap, tokenHash) ? tokenMap[tokenHash] : null;
+  if (!mapping?.ownerId || mapping.ownerId !== proof.ownerId) {
+    json(res, 200, { ok: true, deleted: false });
     return;
   }
   const owner = readOwner(mapping.ownerId);
@@ -411,7 +481,17 @@ const server = createServer((req, res) => {
     return;
   }
 
-  const url = new URL(req.url, 'http://localhost');
+  const rawUrl = req.url || '/';
+  let url;
+  try {
+    if (!rawUrl.startsWith('/') || rawUrl.startsWith('//')) {
+      throw new Error('Invalid request target');
+    }
+    url = new URL(rawUrl, 'http://localhost');
+  } catch {
+    json(res, 400, { error: 'Invalid request URL' });
+    return;
+  }
   if (req.method === 'GET' && url.pathname === '/health') {
     json(res, 200, { status: 'ok' });
     return;
