@@ -470,15 +470,19 @@ test("exceeding maxSubscriptionsPerConnection closes the socket with 1008", asyn
 });
 
 test("relay sends empty text heartbeat on connect and ping, and supports deleteOwner", async () => {
-  await withRelay(async ({ connect, relay, run }) => {
+  await withRelay(async ({ relay, run }) => {
     const heartbeats = [];
     const socket = new WebSocket(`ws://127.0.0.1:${relay.port}`);
+    const firstFrame = once(socket, "message", { signal: AbortSignal.timeout(3000) });
     socket.on("message", (data, isBinary) => {
       if (!isBinary && data.length === 0) heartbeats.push(Date.now());
     });
     await once(socket, "open", { signal: AbortSignal.timeout(3000) });
+    const [initialData, initialIsBinary] = await firstFrame;
+    assert.equal(initialIsBinary, false, "first frame on connect must be a text heartbeat");
+    assert.equal(initialData.length, 0, "connect heartbeat must be an empty text frame");
     await send(socket, request([oldMessage], true));
-    await sleep(90);
+    await sleep(120);
     assert.ok(heartbeats.length >= 2, `expected initial + ping heartbeats, got ${heartbeats.length}`);
 
     const db = new Database("evolu-relay.db");
@@ -503,5 +507,5 @@ test("relay sends empty text heartbeat on connect and ping, and supports deleteO
       assert.equal(db.prepare("SELECT COUNT(*) AS n FROM evolu_writeKey WHERE ownerId = ?").get(ownerBytes).n, 0);
       assert.equal(db.prepare("SELECT COUNT(*) AS n FROM getbased_compacted_timestamp WHERE ownerId = ?").get(ownerBytes).n, 0);
     } finally { db.close(); }
-  }, { pingInterval: "40ms" });
+  }, { pingInterval: "80ms" });
 });
