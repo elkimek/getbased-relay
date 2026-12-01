@@ -168,13 +168,15 @@ test("the real Evolu relay accepts a fresh write after compaction", async () => 
   const dataDir = mkdtempSync(join(tmpdir(), "compact-owner-real-relay-"));
   const dbPath = join(dataDir, "compact-owner-relay-test.db");
   const ownerIdBytes = randomBytes(16);
+  const writeKey = randomBytes(16);
+  const wrongKey = randomBytes(16);
   const oldMessage = {
     timestamp: { millis: 1_000, counter: 0, nodeId: "0011223344556677" },
     change: Buffer.alloc(80),
   };
   const initial = await openRealRelayStorage(dataDir, true);
   const initialWrite = await initial.run(
-    initial.storage.writeMessages(ownerIdBytes, [oldMessage]),
+    initial.storage.writeMessages(ownerIdBytes, writeKey, [oldMessage]),
   );
   assert.equal(initialWrite.ok, true, "fixture write should succeed through Evolu storage");
   await initial.close();
@@ -191,10 +193,16 @@ test("the real Evolu relay accepts a fresh write after compaction", async () => 
   const rebuilt = await openRealRelayStorage(dataDir, false);
   const freshMessage = {
     timestamp: { millis: 2_000, counter: 0, nodeId: "0011223344556677" },
-    change: Buffer.alloc(17),
+    change: Buffer.alloc(41),
   };
+  const wrongKeyReplay = await rebuilt.run(
+    rebuilt.storage.writeMessages(ownerIdBytes, wrongKey, [oldMessage]),
+  );
+  assert.equal(wrongKeyReplay.ok, false, "wrong writeKey must not acknowledge a compacted replay");
+  assert.equal(wrongKeyReplay.error.type, "StorageWriteKeyError");
+  assert.equal(rebuilt.replayEvents.length, 0, "unauthorized replay must not emit replay_filtered");
   const replayOnly = await rebuilt.run(
-    rebuilt.storage.writeMessages(ownerIdBytes, [oldMessage]),
+    rebuilt.storage.writeMessages(ownerIdBytes, writeKey, [oldMessage]),
   );
   assert.equal(
     replayOnly.ok,
@@ -202,7 +210,7 @@ test("the real Evolu relay accepts a fresh write after compaction", async () => 
     "an exact replay is acknowledged without restoring its encrypted payload",
   );
   const rebuiltWrite = await rebuilt.run(
-    rebuilt.storage.writeMessages(ownerIdBytes, [oldMessage, freshMessage]),
+    rebuilt.storage.writeMessages(ownerIdBytes, writeKey, [oldMessage, freshMessage]),
   );
   assert.equal(
     rebuiltWrite.ok,
@@ -216,8 +224,9 @@ test("the real Evolu relay accepts a fresh write after compaction", async () => 
   assert.equal(rebuilt.replayEvents[1].data.rejectedMessages, 1);
   assert.equal(rebuilt.replayEvents[1].data.acceptedMessages, 1);
   const otherOwnerIdBytes = randomBytes(16);
+  const otherWriteKey = randomBytes(16);
   const otherOwnerWrite = await rebuilt.run(
-    rebuilt.storage.writeMessages(otherOwnerIdBytes, [oldMessage]),
+    rebuilt.storage.writeMessages(otherOwnerIdBytes, otherWriteKey, [oldMessage]),
   );
   assert.equal(
     otherOwnerWrite.ok,
@@ -230,7 +239,7 @@ test("the real Evolu relay accepts a fresh write after compaction", async () => 
   const usage = verify
     .prepare('SELECT "storedBytes", "firstTimestamp", "lastTimestamp" FROM evolu_usage WHERE "ownerId" = ?')
     .get(ownerIdBytes);
-  assert.equal(usage.storedBytes, 17);
+  assert.equal(usage.storedBytes, 41);
   assert.notEqual(usage.firstTimestamp, null);
   assert.notEqual(usage.lastTimestamp, null);
   assert.equal(

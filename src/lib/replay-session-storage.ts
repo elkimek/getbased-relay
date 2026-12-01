@@ -3,7 +3,7 @@
 import {assert, NonNegativeInt} from '@evolu/common';
 import {
   InfiniteUpperBound, RangeType, timestampBytesToFingerprint,
-  type Fingerprint, type OwnerIdBytes, type Storage, type TimestampBytes,
+  type Fingerprint, type OwnerIdBytes, type RelayStorage, type Storage, type TimestampBytes,
 } from '@evolu/common/local-first';
 
 const index = (n: number) => NonNegativeInt.orThrow(n);
@@ -13,7 +13,7 @@ interface Acknowledged {
   hashes: Fingerprint[];
   seen: Set<string>;
 }
-export function createReplaySessionStorage(base: Storage) {
+export function createReplaySessionStorage<S extends Storage | RelayStorage>(base: S) {
   const owners = new Map<string, Acknowledged>();
   let disposed = false;
   const key = (owner: OwnerIdBytes) => Buffer.from(owner).toString('hex');
@@ -74,7 +74,7 @@ export function createReplaySessionStorage(base: Storage) {
     };
     return {ack, liveSize, size, ackBeforeIndex};
   };
-  const storage: Storage = {
+  const storage: S = {
     ...base,
     getSize(owner) {return index(base.getSize(owner) + (owners.get(key(owner))?.timestamps.length || 0));},
     fingerprint(owner, begin, end) {
@@ -120,7 +120,6 @@ export function createReplaySessionStorage(base: Storage) {
         return {type: RangeType.Fingerprint, upperBound: bound, fingerprint};
       });
     },
-    deleteOwner(owner) {owners.delete(key(owner)); base.deleteOwner(owner);},
   };
   return {storage, acknowledge, forgetOwner: (owner: OwnerIdBytes) => owners.delete(key(owner)),
     dispose() {disposed = true; owners.clear();}};

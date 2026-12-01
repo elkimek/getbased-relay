@@ -17,9 +17,9 @@ Notable changes to getbased-relay are documented here. The project follows Seman
 
 ### Changed
 
-- Pin `@evolu/common` 8.24.1 and `@evolu/nodejs` 4.4.3 together, adopting Evolu's SQLite 3.54.1 core, native timestamp storage, and prebuilt Node addon. Remove obsolete optional tooling peer overrides.
+- Pin `@evolu/common` 8.30.0 and `@evolu/nodejs` 4.6.1 together, adopting Evolu's SQLite 3.54.1 core, native timestamp storage, prebuilt Node addon, `RelayStorage` write-key validation under the owner lock, `Relay.deleteOwner`, and empty-text-frame WebSocket heartbeats on connect and ping. Remove obsolete optional tooling peer overrides.
 - Retain the direct `better-sqlite3` dependency for getbased's operational helpers, owner proofs, metrics, and compaction.
-- Update `ws` to 8.23.0 (fixing remote auto-Pong memory exhaustion DoS), Node.js Docker images to 24.22.3-slim, and group `@evolu/*` in Dependabot config.
+- Update `ws` to 8.23.0 (fixing remote auto-Pong memory exhaustion DoS), `@types/node` to 24.19.2, Node.js Docker images to 24.22.3-slim, and group `@evolu/*` in Dependabot config.
 
 ### Fixed
 

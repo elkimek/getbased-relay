@@ -7,13 +7,14 @@
 // acknowledges exact replays without re-inserting their encrypted payloads.
 
 import Database from "better-sqlite3";
-import { isNonEmptyArray, ok, type OwnerId } from "@evolu/common";
+import { createUnknownError, err, isNonEmptyArray, ok, trySync, type OwnerId } from "@evolu/common";
 import {
   ownerIdBytesToOwnerId,
   timestampToTimestampBytes,
   type EncryptedCrdtMessage,
   type OwnerIdBytes,
-  type Storage,
+  type RelaySqliteStorage,
+  type RelayStorage,
 } from "@evolu/common/local-first";
 import {createReplaySessionStorage} from "./replay-session-storage.js";
 import type { Logger } from "./logger.js";
@@ -59,21 +60,21 @@ export function countCompactedTimestamps(
 }
 
 export interface ReplaySession extends Disposable {
-  readonly storage: Storage;
-  readonly withBroadcast: (broadcast: (ownerId: OwnerId, messages: readonly EncryptedCrdtMessage[]) => void) => Storage;
+  readonly storage: RelaySqliteStorage;
+  readonly withBroadcast: (broadcast: (ownerId: OwnerId, messages: readonly EncryptedCrdtMessage[]) => void) => RelayStorage;
 }
 export interface CompactionReplayGuard extends Disposable {
   readonly createSession: () => ReplaySession;
-  readonly storage: Storage;
+  readonly storage: RelaySqliteStorage;
   /** Broadcast only accepted writes while compaction still holds off. */
   readonly withBroadcast: (
     broadcast: (ownerId: OwnerId, messages: readonly EncryptedCrdtMessage[]) => void,
-  ) => Storage;
+  ) => RelayStorage;
 }
 
 export function createCompactionReplayGuard(
   dbPath: string,
-  storage: Storage,
+  storage: RelaySqliteStorage,
   logger: Logger,
 ): CompactionReplayGuard {
   const db = new Database(dbPath, { fileMustExist: true });
@@ -89,16 +90,16 @@ export function createCompactionReplayGuard(
     WHERE "ownerId" = ?
   `);
 
-  const sessions = new Set<ReturnType<typeof createReplaySessionStorage>>();
+  const sessions = new Set<ReturnType<typeof createReplaySessionStorage<RelaySqliteStorage>>>();
   function createSession(): ReplaySession {
     const session = createReplaySessionStorage(storage);
     sessions.add(session);
     function createGuardedStorage(
       broadcast?: (ownerId: OwnerId, messages: readonly EncryptedCrdtMessage[]) => void,
-    ): Storage {
+    ): RelaySqliteStorage {
       return {
         ...session.storage,
-        writeMessages: (ownerIdBytes, messages) => async (run) => {
+        writeMessages: (ownerIdBytes, writeKey, messages) => async (run) => {
           const ownerId = ownerIdBytesToOwnerId(ownerIdBytes);
           return withOwnerWriteLock(ownerId, async () => {
             const accepted: EncryptedCrdtMessage[] = [];
@@ -115,27 +116,60 @@ export function createCompactionReplayGuard(
             }
 
             const rejectedMessages = messages.length - accepted.length;
-            if (rejectedMessages > 0) {
-              logger.emit("info", "compaction.replay_filtered", {
-                ownerId,
-                rejectedMessages,
-                rejectedBytes,
-                acceptedMessages: accepted.length,
-              });
+            if (!isNonEmptyArray(accepted)) {
+              // Evolu 8.30+ checks writeKey inside RelayStorage.writeMessages
+              // rather than before it; never acknowledge replays for a wrong key.
+              const valid = trySync(
+                () => storage.validateWriteKey(ownerIdBytes, writeKey),
+                createUnknownError,
+              );
+              if (!valid.ok) return valid;
+              if (!valid.value) {
+                return err({ type: "StorageWriteKeyError", ownerId });
+              }
+              if (rejectedMessages > 0) {
+                logger.emit("info", "compaction.replay_filtered", {
+                  ownerId,
+                  rejectedMessages,
+                  rejectedBytes,
+                  acceptedMessages: 0,
+                });
+              }
+              session.acknowledge(ownerIdBytes, acknowledged);
+              return ok();
             }
-            if (!isNonEmptyArray(accepted)) {session.acknowledge(ownerIdBytes, acknowledged); return ok();}
-            const result = await run(storage.writeMessages(ownerIdBytes, accepted));
+            const result = await run(storage.writeMessages(ownerIdBytes, writeKey, accepted));
             // The protocol normally broadcasts its original, unfiltered batch.
             // Send the accepted batch here, after persistence and before releasing
             // the same-owner lock, so compaction cannot slip between the two.
-            if (result.ok) {session.acknowledge(ownerIdBytes, acknowledged); broadcast?.(ownerId, accepted);}
+            if (result.ok) {
+              if (rejectedMessages > 0) {
+                logger.emit("info", "compaction.replay_filtered", {
+                  ownerId,
+                  rejectedMessages,
+                  rejectedBytes,
+                  acceptedMessages: accepted.length,
+                });
+              }
+              session.acknowledge(ownerIdBytes, acknowledged);
+              broadcast?.(ownerId, accepted);
+            }
             return result;
           });
         },
-        deleteOwner: (ownerIdBytes: OwnerIdBytes) => {
-          storage.deleteOwner(ownerIdBytes);
-          deleteOwnerReplayState.run(Buffer.from(ownerIdBytes));
-          for (const active of sessions) active.forgetOwner(ownerIdBytes);
+        deleteOwner: (ownerIdBytes: OwnerIdBytes) => async (run) => {
+          const ownerId = ownerIdBytesToOwnerId(ownerIdBytes);
+          return withOwnerWriteLock(ownerId, async () => {
+            const result = await run(storage.deleteOwner(ownerIdBytes));
+            if (!result.ok) return result;
+            const cleaned = trySync(
+              () => deleteOwnerReplayState.run(Buffer.from(ownerIdBytes)),
+              createUnknownError,
+            );
+            if (!cleaned.ok) return cleaned;
+            for (const active of sessions) active.forgetOwner(ownerIdBytes);
+            return ok();
+          });
         },
       };
     }
