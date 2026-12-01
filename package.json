@@ -13,8 +13,8 @@
     "test": "tsc && node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@evolu/common": "8.24.1",
-    "@evolu/nodejs": "4.4.3",
+    "@evolu/common": "8.30.0",
+    "@evolu/nodejs": "4.6.1",
     "better-sqlite3": "^13.0.3",
     "ws": "^8.23.0"
   },
