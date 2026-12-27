@@ -13,13 +13,15 @@ Notable changes to getbased-relay are documented here. The project follows Seman
 - Support an opt-in proxy-overwritten `SELF_CLIENT_IP_HEADER` (passed through from `.env` in `docker-compose.yml`) and validate forwarded IPs with `isIP()` in `/self/*` so Docker-bridged reverse proxies keep per-client rate-limit buckets once the proxy overwrites `X-Getbased-Client-IP`.
 - Cap self-service compaction replay tombstones (`MAX_COMPACTED_TIMESTAMPS_PER_OWNER` / `MAX_COMPACTED_TIMESTAMPS_GLOBAL`) atomically and expose total tombstone counts in `/metrics`.
 - Cap subscriptions per WebSocket connection (`1000`, closing exceeding peers with WebSocket close code `1008`), add `Cache-Control: no-store` and `X-Content-Type-Options: nosniff` headers to admin and self-service responses, and prevent log payload keys from clobbering structured log metadata.
+- Override transitive `ws` (pinned to 8.22.0 by `@evolu/nodejs` 4.6.1) to the root `ws` (`^8.23.4`) so no vulnerable nested `ws` copy ships in `package-lock.json` (resolves `CVE-2026-140009` / `GHSA-37g9-w4hg-h9qr` as well as `GHSA-rx28-c24h-x234`, `GHSA-w7p6-25gg-jppr`, `GHSA-8862-65x6-997w`, and `GHSA-25qv-j4h4-x525`).
+- Eliminate check-then-open `existsSync` TOCTOU races in `src/lib/startup-check.ts` and `context-gateway/server.js`.
 - Remove `python3`, `make`, and `g++` from the final production relay Docker image and add `.dockerignore` files.
 
 ### Changed
 
 - Pin `@evolu/common` 8.30.0 and `@evolu/nodejs` 4.6.1 together, adopting Evolu's SQLite 3.54.1 core, native timestamp storage, prebuilt Node addon, `RelayStorage` write-key validation under the owner lock, `Relay.deleteOwner`, and empty-text-frame WebSocket heartbeats on connect and ping. Remove obsolete optional tooling peer overrides.
 - Retain the direct `better-sqlite3` dependency for getbased's operational helpers, owner proofs, metrics, and compaction.
-- Update `ws` to 8.23.0 (fixing remote auto-Pong memory exhaustion DoS), `@types/node` to 24.19.2, Node.js Docker images to 24.22.3-slim, and group `@evolu/*` in Dependabot config.
+- Update `ws` to 8.23.4, `typescript` to 7.1.2, `@types/node` to 24.19.5, `github/codeql-action` to 4.39.7, Node.js Docker images to 24.24.0-slim, and group `@evolu/*` in Dependabot config.
 
 ### Fixed
 
@@ -43,7 +45,7 @@ Notable changes to getbased-relay are documented here. The project follows Seman
 
 - Back up the relay volume and retain the previous image before deployment. Rebuild with `npm ci` and `npm run build`, or rebuild the relay image. Preserve the database volume, owner keys, environment settings and existing HTTP/proxy routes; no database conversion or browser package update is required.
 - The native addon supports Linux (glibc >=2.28 or musl) and macOS >=13.5 on x64 and arm64; native Windows execution is no longer available.
-- Keep Node.js >=24.20.0; both Docker images are pinned to Node.js 24.22.3-slim. Native build tools are still used only in the Docker build stage and are omitted from the runtime image. Validate the new relay with current app clients before updating the browser packages.
+- Keep Node.js >=24.20.0; both Docker images are pinned to Node.js 24.24.0-slim. Native build tools are still used only in the Docker build stage and are omitted from the runtime image. Validate the new relay with current app clients before updating the browser packages.
 - To enable per-IP `/self/*` rate limiting behind Docker-bridged reverse proxies, first add `header_up X-Getbased-Client-IP {http.request.remote.host}` to your Caddy `/self/*` (or `self.*`) proxy block, then set `SELF_CLIENT_IP_HEADER=x-getbased-client-ip` in `.env`. Do not set `SELF_CLIENT_IP_HEADER` before the proxy overwrites that header.
 
 ## [2.0.2] - 2026-10-13

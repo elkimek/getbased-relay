@@ -62,7 +62,7 @@ docker compose up -d --build
 
 Requires Node.js >= 24.20.0; use Node.js 24 LTS. TypeScript is installed as a development dependency. Evolu's native addon supports Linux (glibc >=2.28 or musl) and macOS >=13.5 on x64 and arm64. Native Windows relay execution is not supported by the new addon.
 
-Both Docker images pin Node.js 24.22.3 LTS by tag and digest. Dependabot keeps updates within the current Node major; a future runtime major requires a separate LTS and compatibility review. CI runs the regression suite inside the built relay image and checks the built gateway image's startup, verified context upload, persistence, read, and revocation.
+Both Docker images pin Node.js 24.24.0 LTS by tag and digest. Dependabot keeps updates within the current Node major; a future runtime major requires a separate LTS and compatibility review. CI runs the regression suite inside the built relay image and checks the built gateway image's startup, verified context upload, persistence, read, and revocation.
 
 ```bash
 npm ci

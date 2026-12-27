@@ -1,6 +1,5 @@
 import { createServer, request as httpRequest } from 'node:http';
 import {
-  existsSync,
   mkdirSync,
   readFileSync,
   renameSync,
@@ -58,7 +57,6 @@ function ownerPath(ownerId) {
 }
 
 function safeReadJson(path, fallback) {
-  if (!existsSync(path)) return fallback;
   try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return fallback; }
 }
 
@@ -380,10 +378,6 @@ function handleGetContext(req, res, token, tokenHash, url) {
   if (!mapping?.ownerId) {
     // Backward compatibility for pre-owner-bound token-keyed files.
     const legacyPath = legacyTokenFile(token);
-    if (!existsSync(legacyPath)) {
-      json(res, 404, { error: 'No context found for this token' });
-      return;
-    }
     const stored = safeReadJson(legacyPath, null);
     if (!stored) {
       json(res, 404, { error: 'No context found for this token' });

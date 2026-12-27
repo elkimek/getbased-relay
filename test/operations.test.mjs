@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { connect as netConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +13,7 @@ import { createLogger } from "../dist/lib/logger.js";
 import { loadConfig } from "../dist/lib/config.js";
 import { withOwnerWriteLock } from "../dist/lib/owner-write-lock.js";
 import { ensureCompactionReplayTable } from "../dist/lib/compaction-replay.js";
+import { runStartupChecks } from "../dist/lib/startup-check.js";
 
 const logger = { emit() {} };
 const ownerId = Buffer.alloc(16, 1).toString("base64url");
@@ -185,6 +186,30 @@ test("admin server rejects malformed protocol-relative URLs without crashing", a
     await admin.stop();
     tracker.stop();
     metrics.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("startup checks handle fresh, invalid, and valid SQLite databases", () => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-startup-"));
+  const cfg = { dataDir: dir, relayName: "relay" };
+  try {
+    assert.deepEqual(runStartupChecks(cfg, logger), { ok: true, fresh: true });
+
+    writeFileSync(join(dir, "relay.db"), "not-a-sqlite-file");
+    const invalid = runStartupChecks(cfg, logger);
+    assert.equal(invalid.ok, false);
+    assert.match(invalid.error, /Not a valid SQLite file/);
+
+    rmSync(join(dir, "relay.db"));
+    const db = new Database(join(dir, "relay.db"));
+    try {
+      db.exec('CREATE TABLE evolu_timestamp (t BLOB); CREATE TABLE evolu_usage (ownerId BLOB PRIMARY KEY, storedBytes INTEGER); CREATE TABLE evolu_writeKey (writeKey BLOB); CREATE TABLE evolu_message (timestamp BLOB)');
+    } finally {
+      db.close();
+    }
+    assert.deepEqual(runStartupChecks(cfg, logger), { ok: true, fresh: false });
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
