@@ -16,13 +16,16 @@
     "@evolu/common": "8.30.0",
     "@evolu/nodejs": "4.6.1",
     "better-sqlite3": "^13.2.0",
-    "ws": "^8.23.1"
+    "ws": "^8.23.4"
+  },
+  "overrides": {
+    "ws": "$ws"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^9.6.0",
-    "@types/node": "^24.19.4",
+    "@types/node": "^24.19.5",
     "@types/ws": "^8.18.2",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   },
   "license": "AGPL-3.0-or-later",
   "allowScripts": {

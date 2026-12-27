@@ -1,5 +1,5 @@
 import Database from "better-sqlite3";
-import { existsSync, openSync, readSync, closeSync } from "fs";
+import { openSync, readSync, closeSync } from "fs";
 import { join } from "path";
 import type { RelayConfig } from "./config.js";
 import type { Logger } from "./logger.js";
@@ -23,12 +23,8 @@ export function runStartupChecks(
 ): CheckResult {
   const dbPath = join(config.dataDir, `${config.relayName}.db`);
 
-  if (!existsSync(dbPath)) {
-    logger.emit("info", "startup.fresh_db", { path: dbPath });
-    return { ok: true, fresh: true };
-  }
-
-  // Check SQLite magic bytes (read only 16 bytes)
+  // Check SQLite magic bytes directly via openSync (read only 16 bytes)
+  // to avoid a check-then-open TOCTOU race with existsSync.
   try {
     const fd = openSync(dbPath, "r");
     const header = Buffer.alloc(16);
@@ -43,6 +39,10 @@ export function runStartupChecks(
       return { ok: false, error: "Not a valid SQLite file" };
     }
   } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") {
+      logger.emit("info", "startup.fresh_db", { path: dbPath });
+      return { ok: true, fresh: true };
+    }
     logger.emit("error", "startup.read_failed", {
       path: dbPath,
       error: (e as Error).message,
